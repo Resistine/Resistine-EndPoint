@@ -13,7 +13,7 @@ set -euo pipefail
 PKG_PATH=""
 AGENT_NAME=""
 AGENT_GROUP=""
-MANAGER=""
+TOKEN_FILE=""
 STATUS_FILE=""
 LOG_FILE=""
 RESTORE_KEYS="false"
@@ -32,8 +32,13 @@ while [ $# -gt 0 ]; do
             AGENT_GROUP="$2"
             shift 2
             ;;
+        --token-file)
+            TOKEN_FILE="$2"
+            shift 2
+            ;;
         --manager)
-            MANAGER="$2"
+            # Accepted for compatibility; Wazuh 5.0 takes the manager address
+            # from the enrollment token.
             shift 2
             ;;
         --status-file)
@@ -57,18 +62,27 @@ done
 
 # --- Validation ---
 if [ -z "$PKG_PATH" ] || [ -z "$AGENT_NAME" ] || [ -z "$AGENT_GROUP" ] \
-    || [ -z "$MANAGER" ] || [ -z "$STATUS_FILE" ] || [ -z "$LOG_FILE" ]; then
+    || [ -z "$TOKEN_FILE" ] || [ -z "$STATUS_FILE" ] || [ -z "$LOG_FILE" ]; then
     echo "Missing required arguments" >&2
     exit 1
 fi
+
+# The token file holds the enrollment secret: delete it however we exit.
+trap 'rm -f "$TOKEN_FILE"' EXIT
 
 if ! [[ "$AGENT_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "Invalid agent name: $AGENT_NAME" >&2
     exit 1
 fi
 
-if ! [[ "$AGENT_GROUP" =~ ^[A-Za-z0-9._-]+$ ]]; then
+# Comma-separated list, e.g. "default,user.example.com".
+if ! [[ "$AGENT_GROUP" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; then
     echo "Invalid agent group: $AGENT_GROUP" >&2
+    exit 1
+fi
+
+if [ ! -s "$TOKEN_FILE" ]; then
+    echo "Enrollment token file missing or empty: $TOKEN_FILE" >&2
     exit 1
 fi
 
@@ -87,10 +101,10 @@ write_status() {
 # Binary overrides — let the test harness substitute fakes without us having to
 # search PATH (real installs always use the absolute paths below).
 INSTALLER_BIN="${INSTALLER_BIN:-installer}"
-SED_BIN="${SED_BIN:-sed}"
+PERL_BIN="${PERL_BIN:-/usr/bin/perl}"
 SECURITY_BIN="${SECURITY_BIN:-security}"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
-AGENT_AUTH_BIN="${AGENT_AUTH_BIN:-/Library/Ossec/bin/agent-auth}"
+AGENT_AUTH_BIN="${AGENT_AUTH_BIN:-/Library/Ossec/bin/wazuh-agent-auth}"
 WAZUH_CONTROL_BIN="${WAZUH_CONTROL_BIN:-/Library/Ossec/bin/wazuh-control}"
 OSSEC_CONF_OVERRIDE="${OSSEC_CONF_OVERRIDE:-/Library/Ossec/etc/ossec.conf}"
 CLIENT_KEYS_OVERRIDE="${CLIENT_KEYS_OVERRIDE:-/Library/Ossec/etc/client.keys}"
@@ -111,13 +125,35 @@ CURRENT_STEP="install_pkg"
 write_status '{"status":"running","step":"install_pkg","pid":'"$$"'}'
 "$INSTALLER_BIN" -pkg "$PKG_PATH" -target /
 
-# --- Step 2: Patch ossec.conf ---
+# --- Step 2: Pin enrollment name + groups in ossec.conf ---
+# Wazuh 5.0 reads them from <agent><enrollment>. The package already wrote
+# them from /tmp/wazuh_envs; this re-pins them (and inserts the tags if the
+# package didn't) so the enrollment below uses exactly what we expect.
+# perl instead of sed: BSD sed can't insert newlines.
 CURRENT_STEP="patch_config"
 write_status '{"status":"running","step":"patch_config","pid":'"$$"'}'
 OSSEC_CONF="$OSSEC_CONF_OVERRIDE"
-"$SED_BIN" -i '' "s|<agent_name>.*</agent_name>|<agent_name>${AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
+EFFECTIVE_AGENT_NAME="$AGENT_NAME"
+EFFECTIVE_GROUPS="$AGENT_GROUP"
+DEFAULT_GROUP="default"
 
-# --- Step 3: Key Restore or Enrollment ---
+set_enrollment_conf() {
+    if grep -q '<agent_name>' "$OSSEC_CONF"; then
+        "$PERL_BIN" -pi -e "s|<agent_name>[^<]*</agent_name>|<agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
+    elif grep -q '<enrollment>' "$OSSEC_CONF"; then
+        "$PERL_BIN" -pi -e "s|<enrollment>|<enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
+    else
+        "$PERL_BIN" -pi -e "s|</agent>|  <enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>\n    </enrollment>\n  </agent>|" "$OSSEC_CONF"
+    fi
+    if grep -q '<groups>' "$OSSEC_CONF"; then
+        "$PERL_BIN" -pi -e "s|<groups>[^<]*</groups>|<groups>${EFFECTIVE_GROUPS}</groups>|" "$OSSEC_CONF"
+    else
+        "$PERL_BIN" -pi -e "s|<enrollment>|<enrollment>\n      <groups>${EFFECTIVE_GROUPS}</groups>|" "$OSSEC_CONF"
+    fi
+}
+set_enrollment_conf
+
+# --- Step 3: Enrollment (wazuh-agent-auth --token-file) ---
 CURRENT_STEP="enrollment"
 write_status '{"status":"running","step":"enrollment","pid":'"$$"'}'
 
@@ -128,83 +164,87 @@ KC_SERVICE="com.resistine.wazuh.agent"
 KC_ACCOUNT="client_key"
 AGENT_AUTH_LOG="${LOG_FILE%.log}-agent-auth.log"
 
-# Always run agent-auth so the manager receives the group in the registration
-# request.  Server-side groups are auto-created on enroll; restoring a stale
-# client.keys would skip that and the agent would land in "default".
+# Always enroll fresh so the manager records the current name + groups.
+# wazuh-agent-auth also refuses to enroll while a client.keys exists.
 rm -f "$CLIENT_KEYS"
 
-# agent-auth writes its diagnostic lines to stderr on success and to stdout on
-# some failure modes — capture both so we can detect "Duplicate agent name".
-EFFECTIVE_AGENT_NAME="$AGENT_NAME"
+# Exit codes (wazuh-agent-auth): 0 done, 1 could not run, 2 token rejected,
+# 3 CA not established, 4 enrollment refused, 5 not committed,
+# 6 configuration not updated.
 ENROLLMENT_RESULT="enroll_failed"
 ENROLLMENT_ERROR=""
-MAX_ENROLL_ATTEMPTS=3
+MAX_ENROLL_ATTEMPTS="${MAX_ENROLL_ATTEMPTS:-4}"
+ENROLL_RETRY_SECONDS="${ENROLL_RETRY_SECONDS:-3}"
 
-for attempt in $(seq 1 "$MAX_ENROLL_ATTEMPTS"); do
+attempt=0
+while [ "$attempt" -lt "$MAX_ENROLL_ATTEMPTS" ]; do
+    attempt=$((attempt + 1))
     set +e
-    "$AGENT_AUTH_BIN" \
-        -m "$MANAGER" \
-        -A "$EFFECTIVE_AGENT_NAME" \
-        -G "$AGENT_GROUP" \
-        > "$AGENT_AUTH_LOG" 2>&1
+    "$AGENT_AUTH_BIN" --token-file "$TOKEN_FILE" > "$AGENT_AUTH_LOG" 2>&1
     AUTH_RC=$?
     set -e
 
-    # Mirror agent-auth output into the main install log for diagnostics.
+    # Mirror the tool's output into the main install log for diagnostics.
     cat "$AGENT_AUTH_LOG" >&2 || true
 
-    if [ "$AUTH_RC" -eq 0 ] && [ -s "$CLIENT_KEYS" ]; then
+    if [ "$AUTH_RC" -eq 0 ]; then
         ENROLLMENT_RESULT="enrolled"
-        AGENT_NAME="$EFFECTIVE_AGENT_NAME"
         break
     fi
 
-    # Detect specific failure modes for retry + reporting.
-    if grep -q "Duplicate agent name" "$AGENT_AUTH_LOG"; then
+    # Duplicate name (manager error 9008): retry under a suffixed name. The
+    # base name stays intact so the dashboard still groups records by device.
+    if grep -qE "9008|[Dd]uplicate.*name" "$AGENT_AUTH_LOG"; then
         ENROLLMENT_ERROR="duplicate_name"
-        # Append a short, sortable, install-attempt suffix.  We deliberately
-        # keep the base name intact so the dashboard still groups records by
-        # device; the suffix only changes on retry.
         SUFFIX="$(date +%s | tail -c 7)-$attempt"
         EFFECTIVE_AGENT_NAME="${AGENT_NAME}-${SUFFIX}"
+        set_enrollment_conf
         continue
     fi
 
-    if grep -q "Unable to connect" "$AGENT_AUTH_LOG" \
-        || grep -q "Connection refused" "$AGENT_AUTH_LOG" \
-        || grep -q "Network is unreachable" "$AGENT_AUTH_LOG"; then
+    case "$AUTH_RC" in
+        2)
+            ENROLLMENT_ERROR="token_rejected"
+            break
+            ;;
+        4)
+            # Refused. Most likely one of the groups (the user's own group)
+            # doesn't exist on the manager yet: fall back to "default" so the
+            # agent is still enrolled and reporting.
+            if [ "$EFFECTIVE_GROUPS" != "$DEFAULT_GROUP" ]; then
+                echo "enrollment refused with groups ${EFFECTIVE_GROUPS}; retrying with ${DEFAULT_GROUP} only" >&2
+                EFFECTIVE_GROUPS="$DEFAULT_GROUP"
+                set_enrollment_conf
+                continue
+            fi
+            ENROLLMENT_ERROR="enrollment_refused"
+            break
+            ;;
+        3) ENROLLMENT_ERROR="ca_not_established" ;;
+        *) ENROLLMENT_ERROR="enroll_rc_${AUTH_RC}" ;;
+    esac
+
+    if grep -qE "onnection refused|nreachable|nable to connect|timed out|esolve" "$AGENT_AUTH_LOG"; then
         ENROLLMENT_ERROR="manager_unreachable"
-    else
-        ENROLLMENT_ERROR="enroll_rc_${AUTH_RC}"
     fi
 
-    # Transient failures (TLS handshake / routing not settled right after the
-    # VPN comes up) reliably succeed on a second attempt — previously only
-    # duplicate_name retried and every other error bailed on attempt 1, which
-    # made users see "enrollment failed (code 1)" and then succeed manually.
+    # Transient failures (TLS / routing not settled right after the VPN comes
+    # up) usually succeed on a later attempt.
     if [ "$attempt" -lt "$MAX_ENROLL_ATTEMPTS" ]; then
-        echo "agent-auth attempt ${attempt} failed (${ENROLLMENT_ERROR}); retrying in 3s" >&2
-        sleep 3
-        continue
+        echo "wazuh-agent-auth attempt ${attempt} failed (${ENROLLMENT_ERROR}); retrying in ${ENROLL_RETRY_SECONDS}s" >&2
+        sleep "$ENROLL_RETRY_SECONDS"
     fi
-    break
 done
 
-# Hard stop: if we never wrote a client.keys, starting the daemon is pointless
-# (it will crash-loop and launchd will throttle it, producing the spurious
-# "Bootstrap failed: 5: Input/output error" we used to see).
+rm -f "$TOKEN_FILE"
+
+# Hard stop: an agent that never enrolled can't start (it would crash-loop
+# and launchd would throttle it).
 if [ "$ENROLLMENT_RESULT" != "enrolled" ]; then
-    # Persist the manager-side name we tried, plus the precise reason, so the
-    # UI can surface something better than "launchctl bootstrap failed".
-    write_status "{\"status\":\"failed\",\"step\":\"enrollment\",\"error\":\"${ENROLLMENT_ERROR:-enroll_failed}\",\"attempted_name\":\"${EFFECTIVE_AGENT_NAME}\"}"
+    write_status "{\"status\":\"failed\",\"step\":\"enrollment\",\"error\":\"${ENROLLMENT_ERROR:-enroll_failed}\",\"attempted_name\":\"${EFFECTIVE_AGENT_NAME}\",\"groups\":\"${EFFECTIVE_GROUPS}\"}"
     exit 1
 fi
-
-# Update ossec.conf if we ended up enrolling under a suffixed name.
-if [ "$AGENT_NAME" != "$EFFECTIVE_AGENT_NAME" ]; then
-    "$SED_BIN" -i '' "s|<agent_name>.*</agent_name>|<agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF" || true
-    AGENT_NAME="$EFFECTIVE_AGENT_NAME"
-fi
+AGENT_NAME="$EFFECTIVE_AGENT_NAME"
 
 # --- Step 4: Back Up Key ---
 CURRENT_STEP="key_backup"
@@ -267,7 +307,7 @@ chmod o+r /Library/Ossec/var/run/wazuh-agentd.state 2>/dev/null || true
 chmod o+r /Library/Ossec/logs/ossec.log 2>/dev/null || true
 
 # --- Done ---
-write_status "{\"status\":\"success\",\"step\":\"done\",\"enrollment\":\"${ENROLLMENT_RESULT}\",\"agent_name\":\"${AGENT_NAME}\"}"
+write_status "{\"status\":\"success\",\"step\":\"done\",\"enrollment\":\"${ENROLLMENT_RESULT}\",\"agent_name\":\"${AGENT_NAME}\",\"groups\":\"${EFFECTIVE_GROUPS}\"}"
 
 # --- Self-cleanup: remove our one-shot LaunchDaemon plist ---
 INSTALLER_PLIST="${INSTALLER_PLIST_OVERRIDE:-/Library/LaunchDaemons/com.resistine.wazuh-installer.plist}"

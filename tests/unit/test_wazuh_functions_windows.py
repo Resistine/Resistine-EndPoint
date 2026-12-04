@@ -10,7 +10,6 @@ Covers plugins/wazuh/agent/wazuh_functions_windows.py:
 - needs_reenrollment: email mismatch detection
 - is_agent_installed: directory + exe check
 - get_agent_status: service query parsing
-- create_wazuh_group: HTTP success/conflict/failure
 - _is_sysmon_installed: service query 64/32 fallback
 - _download_file: PowerShell download
 - start_agent / stop_agent: service control
@@ -287,41 +286,6 @@ class TestGetAgentStatus:
 
 
 # ===========================================================================
-# create_wazuh_group
-# ===========================================================================
-@pytest.mark.unit
-class TestCreateWazuhGroup:
-    def test_success_200(self):
-        from plugins.wazuh.agent.wazuh_functions_windows import create_wazuh_group
-        mock_resp = MagicMock(status_code=200, text="OK")
-        with patch("requests.post", return_value=mock_resp):
-            assert create_wazuh_group("test.group") is True
-
-    def test_already_exists_409(self):
-        from plugins.wazuh.agent.wazuh_functions_windows import create_wazuh_group
-        mock_resp = MagicMock(status_code=409, text="Group already exists")
-        with patch("requests.post", return_value=mock_resp):
-            assert create_wazuh_group("test.group") is True
-
-    def test_already_exists_text_match(self):
-        from plugins.wazuh.agent.wazuh_functions_windows import create_wazuh_group
-        mock_resp = MagicMock(status_code=400, text="Group already exists")
-        with patch("requests.post", return_value=mock_resp):
-            assert create_wazuh_group("test.group") is True
-
-    def test_server_error_returns_false(self):
-        from plugins.wazuh.agent.wazuh_functions_windows import create_wazuh_group
-        mock_resp = MagicMock(status_code=500, text="Internal error")
-        with patch("requests.post", return_value=mock_resp):
-            assert create_wazuh_group("test.group") is False
-
-    def test_network_error_returns_false(self):
-        from plugins.wazuh.agent.wazuh_functions_windows import create_wazuh_group
-        import requests
-        with patch("requests.post", side_effect=requests.ConnectionError("Network unreachable")):
-            assert create_wazuh_group("test.group") is False
-
-
 # ===========================================================================
 # _is_sysmon_installed
 # ===========================================================================
@@ -546,3 +510,88 @@ class TestAgentStatusEdgeCases:
                 result = get_agent_status()
         # Currently returns "Stopped" by fall-through. Verify it's not raw output.
         assert result in ("Running", "Stopped", "Not Installed")
+
+
+# ===========================================================================
+# Wazuh 5.0 enrollment (token file, groups, single elevated script)
+# ===========================================================================
+@pytest.mark.unit
+class TestWazuh5Enrollment:
+    def test_enrollment_groups_default_plus_user(self, isolated_settings, monkeypatch):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        monkeypatch.setattr(wf, "get_agent_group", lambda: "user.example.com")
+        assert wf.get_enrollment_groups() == "default,user.example.com"
+
+    def test_install_script_passes_no_manager_or_token_to_msi(self):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        script = wf._build_install_script(
+            None, r"C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\w.msi",
+            "HOST-ABC", "default,user.example.com", r"C:\\backup",
+            r"C:\\Temp\\t.token", r"C:\\Temp\\r.result",
+        )
+        assert "'WAZUH_AGENT_NAME=HOST-ABC'" in script
+        assert "'WAZUH_AGENT_GROUP=default,user.example.com'" in script
+        # 4.x-only properties and agent-auth flags are gone.
+        for legacy in ("WAZUH_MANAGER", "WAZUH_REGISTRATION", "WAZUH_PROTOCOL",
+                       "agent-auth.exe' -m", "<address>"):
+            assert legacy not in script
+        # Token only ever travels as a file path, never as a value.
+        assert "WAZUH_ENROLLMENT_TOKEN" not in script
+        assert "--token-file $rsToken" in script
+        assert "wazuh-agent-auth.exe" in script
+
+    def test_service_started_only_after_enrollment(self):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        script = wf._build_install_script(
+            None, "w.msi", "HOST", "default", "backup", "t.token", "r.result")
+        start = script.index("Start-Service -Name 'WazuhSvc'")
+        guard = script.rindex("if ($rsEnrolled)", 0, start)
+        assert script.index("& $rsAuth") < guard < start
+        # Token file removed even if enrollment never ran.
+        assert script.rstrip().endswith(
+            "Remove-Item -Path 't.token' -Force -ErrorAction SilentlyContinue")
+
+    def test_enroll_ps_falls_back_to_default_group(self):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        ps = wf._enroll_ps(r"C:\\t.token", r"C:\\r.result", "HOST", "default,u.x")
+        assert "$rsGroups = 'default,u.x'" in ps
+        assert "if ($rsRc -eq 4)" in ps
+        assert "$rsGroups = 'default'" in ps
+        assert "ENROLL_RESULT=enrolled" in ps and "ENROLL_RESULT=failed" in ps
+        assert "__" not in ps  # every placeholder substituted
+
+    @pytest.mark.parametrize("name,groups", [("bad name", "default"), ("HOST", "default;x")])
+    def test_enroll_ps_rejects_unsafe_values(self, name, groups):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        with pytest.raises(ValueError):
+            wf._enroll_ps("t", "r", name, groups)
+
+    def test_full_install_aborts_without_token(self):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        with patch.object(wf.enrollment, "has_enrollment_token", return_value=False), \
+             patch.object(wf, "download_package") as download, \
+             patch.object(wf, "_run_privileged") as run:
+            assert wf.full_install() is False
+        download.assert_not_called()
+        run.assert_not_called()
+
+    def test_full_install_reports_enrollment_failure(self, tmp_path):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        result_file = tmp_path / "r.result"
+        result_file.write_text("ENROLL_RESULT=failed REASON=token_rejected NAME=H GROUPS=default\n")
+        token_file = tmp_path / "t.token"
+        token_file.write_text("tok")
+        messages = []
+        with patch.object(wf.enrollment, "has_enrollment_token", return_value=True), \
+             patch.object(wf.enrollment, "write_token_file", return_value=str(token_file)), \
+             patch.object(wf, "_new_result_file", return_value=str(result_file)), \
+             patch.object(wf, "_prepare_sysmon_download", return_value=None), \
+             patch.object(wf, "download_package", return_value="w.msi"), \
+             patch.object(wf, "get_agent_name", return_value="HOST"), \
+             patch.object(wf, "get_agent_group", return_value="default"), \
+             patch.object(wf, "_run_privileged", return_value=(True, "SUCCESS")), \
+             patch.object(wf, "is_agent_installed", return_value=True):
+            assert wf.full_install(messages.append) is False
+        assert any("token_rejected" in m for m in messages)
+        assert not token_file.exists()
+        assert not result_file.exists()

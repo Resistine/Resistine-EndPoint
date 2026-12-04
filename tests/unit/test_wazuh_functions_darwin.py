@@ -12,7 +12,6 @@ Covers:
 - get_agent_status — Running / Stopped / Not Installed
 - get_package_url — architecture mapping
 - write_env_file — content, error handling
-- create_wazuh_group — success, 409 already-exists, failure
 - download_package — success, curl failure
 - _run_privileged — success, timeout, exception
 """
@@ -240,7 +239,9 @@ class TestGetPackageUrl:
         from plugins.wazuh.agent.wazuh_functions_darwin import get_package_url
         url = get_package_url()
         assert "arm64" in url
-        assert url.startswith("https://packages.wazuh.com/4.x/macos/")
+        from plugins.wazuh.config import WAZUH_BASE_URL
+        assert url.startswith(WAZUH_BASE_URL + "/")
+        assert "/5.x/macos/" in url
         assert url.endswith(".pkg")
 
     @patch("plugins.wazuh.agent.wazuh_functions_darwin.platform.machine", return_value="x86_64")
@@ -273,64 +274,29 @@ class TestWriteEnvFile:
         with patch("plugins.wazuh.agent.wazuh_functions_darwin.WAZUH_ENV_FILE", str(env_file)):
             from plugins.wazuh.agent import wazuh_functions_darwin as wf
             # Reload to pick up patched constant
-            result = wf.write_env_file("test-host-12345678", "user.example.com")
+            result = wf.write_env_file("test-host-12345678", "default,user.example.com")
         assert result is True
         content = env_file.read_text()
-        assert "WAZUH_MANAGER" in content
-        assert "test-host-12345678" in content
-        assert "user.example.com" in content
+        assert "WAZUH_AGENT_NAME='test-host-12345678'" in content
+        assert "WAZUH_AGENT_GROUP='default,user.example.com'" in content
+
+    def test_never_writes_enrollment_token(self, tmp_path):
+        """The env file sits world-readable in /tmp: the token must never be
+        in it (and without it the pkg installs without enrolling, which is
+        what the postinstall script expects)."""
+        env_file = tmp_path / "wazuh_envs"
+        with patch("plugins.wazuh.agent.wazuh_functions_darwin.WAZUH_ENV_FILE", str(env_file)):
+            from plugins.wazuh.agent import wazuh_functions_darwin as wf
+            wf.write_env_file("host", "default")
+        content = env_file.read_text()
+        assert "TOKEN" not in content
+        assert "WAZUH_MANAGER" not in content
 
     def test_returns_false_on_write_error(self):
         with patch("builtins.open", side_effect=PermissionError("denied")):
             from plugins.wazuh.agent.wazuh_functions_darwin import write_env_file
             result = write_env_file("host", "group")
         assert result is False
-
-
-# ===========================================================================
-# create_wazuh_group
-# ===========================================================================
-@pytest.mark.unit
-class TestCreateWazuhGroup:
-    @patch("requests.post")
-    def test_success_200(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, text="created")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("my.group") is True
-
-    @patch("requests.post")
-    def test_already_exists_409(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=409, text="already exists")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("my.group") is True
-
-    @patch("requests.post")
-    def test_already_exists_in_body(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=422, text="Group already exist")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("my.group") is True
-
-    @patch("requests.post")
-    def test_unexpected_error_returns_false(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=500, text="Internal error")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("my.group") is False
-
-    @patch("requests.post")
-    def test_network_exception_returns_false(self, mock_post):
-        import requests as req
-        mock_post.side_effect = req.exceptions.RequestException("no route")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("my.group") is False
-
-    @patch("requests.post")
-    def test_uses_correct_api_url(self, mock_post):
-        mock_post.return_value = MagicMock(status_code=200, text="ok")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        create_wazuh_group("my.group")
-        call_args = mock_post.call_args
-        assert "validate.resistine.work" in call_args[0][0]
-        assert call_args[1]["params"]["name"] == "my.group"
 
 
 # ===========================================================================

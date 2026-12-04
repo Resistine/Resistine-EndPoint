@@ -6,9 +6,18 @@ Copyright (c) Resistine 2025
 Licensed under the GNU General Public License v2 or later
 """
 
-# --- Package Download ---
-WAZUH_BASE_URL = "https://packages.wazuh.com/4.x/macos"
-WAZUH_VERSION = "4.14.2-1"
+# --- Agent Release ---
+# Wazuh 5.0 agents. While 5.0 is in release-candidate stage the packages live
+# on Wazuh's staging host under /pre-release/5.x/ and carry the stage in their
+# file names (e.g. wazuh-agent-5.0.0-rc2.arm64.pkg). When 5.0 goes GA, switch
+# WAZUH_PKG_BASE to "https://packages.wazuh.com/5.x" and WAZUH_AGENT_VERSION to
+# the GA file version (e.g. "5.0.0-1") — every URL below derives from these two.
+WAZUH_PKG_BASE = "https://packages-staging.xdrsiem.wazuh.info/pre-release/5.x"
+WAZUH_AGENT_VERSION = "5.0.0-rc2"
+
+# --- macOS Package ---
+WAZUH_BASE_URL = f"{WAZUH_PKG_BASE}/macos"
+WAZUH_VERSION = WAZUH_AGENT_VERSION
 
 # Maps platform.machine() output to the expected filename component
 WAZUH_PKG_ARCH_MAP = {
@@ -16,11 +25,10 @@ WAZUH_PKG_ARCH_MAP = {
     "x86_64": "intel64",
 }
 
-# --- Linux Config ---
-LINUX_WAZUH_VERSION = "4.11.0"
-LINUX_WAZUH_REVISION = "1"
-LINUX_WAZUH_DEB_URL = f"https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/wazuh-agent_{LINUX_WAZUH_VERSION}-{LINUX_WAZUH_REVISION}_{{arch}}.deb"
-LINUX_WAZUH_RPM_URL = f"https://packages.wazuh.com/4.x/yum/wazuh-agent-{LINUX_WAZUH_VERSION}-{LINUX_WAZUH_REVISION}.{{arch}}.rpm"
+# --- Linux Packages ---
+LINUX_WAZUH_VERSION = WAZUH_AGENT_VERSION
+LINUX_WAZUH_DEB_URL = f"{WAZUH_PKG_BASE}/apt/pool/main/w/wazuh-agent/wazuh-agent_{LINUX_WAZUH_VERSION}_{{arch}}.deb"
+LINUX_WAZUH_RPM_URL = f"{WAZUH_PKG_BASE}/yum/wazuh-agent-{LINUX_WAZUH_VERSION}.{{arch}}.rpm"
 
 LINUX_PKG_ARCH_MAP_DEB = {
     "x86_64": "amd64",
@@ -33,10 +41,16 @@ LINUX_PKG_ARCH_MAP_RPM = {
 }
 
 # --- Manager Connection ---
+# Wazuh 5.0 agents enroll AND communicate over HTTPS on 1517/TCP. The manager
+# address, enrollment credential and CA pin all come from the enrollment token
+# (see plugins/wazuh/agent/enrollment.py); WAZUH_MANAGER is only the address
+# shown in the UI and must match the address the token was created for.
 WAZUH_MANAGER = "dashboard.resisti.net"
-WAZUH_MANAGER_PORT = "1514"
-WAZUH_REGISTRATION_PORT = "1515"
-WAZUH_PROTOCOL = "tcp"
+WAZUH_AGENT_PORT = "1517"
+
+# Group every agent joins at enrollment. The user's own group is appended when
+# it exists on the manager (see enrollment.build_enrollment_groups).
+WAZUH_DEFAULT_GROUP = "default"
 
 # --- Paths ---
 WAZUH_INSTALL_DIR = "/Library/Ossec"
@@ -46,9 +60,8 @@ WAZUH_ENV_FILE = "/tmp/wazuh_envs"
 LINUX_WAZUH_DIR = "/var/ossec"
 
 # --- Windows Config ---
-WINDOWS_WAZUH_VERSION = "4.11.0"
-WINDOWS_WAZUH_REVISION = "1"
-WINDOWS_WAZUH_MSI_URL = f"https://packages.wazuh.com/4.x/windows/wazuh-agent-{WINDOWS_WAZUH_VERSION}-{WINDOWS_WAZUH_REVISION}.msi"
+WINDOWS_WAZUH_VERSION = WAZUH_AGENT_VERSION
+WINDOWS_WAZUH_MSI_URL = f"{WAZUH_PKG_BASE}/windows/wazuh-agent-{WINDOWS_WAZUH_VERSION}.msi"
 WINDOWS_WAZUH_DIR = r"C:\Program Files (x86)\ossec-agent"
 
 # --- Sysmon ---

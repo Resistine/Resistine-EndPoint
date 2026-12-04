@@ -1,20 +1,19 @@
 """
-Integration tests for scripts/wazuh-postinstall-darwin.sh.
+Integration tests for scripts/wazuh-postinstall-darwin.sh (Wazuh 5.0 agent).
 
-Drives the real shell script with fake `installer`, `sed`, `security`,
-`launchctl`, `agent-auth`, and `wazuh-control` binaries injected via the
-override env-vars the script reads (INSTALLER_BIN, AGENT_AUTH_BIN, …).
-
-These tests cover the fix for the install-failure path observed on a real
-mac install:
-
-    2026/06/30 09:17:24 agent-auth: ERROR: Duplicate agent name: ...
-    Bootstrap failed: 5: Input/output error
+Drives the real shell script with fake `installer`, `security`, `launchctl`,
+`wazuh-agent-auth`, and `wazuh-control` binaries injected via the override
+env-vars the script reads (INSTALLER_BIN, AGENT_AUTH_BIN, …). ossec.conf is
+edited with the real perl, as on macOS.
 
 The script must:
-  - retry agent-auth with a unique suffix on "Duplicate agent name" (≤ 3 tries)
+  - enroll with `wazuh-agent-auth --token-file` and always delete the token
+  - retry under a unique suffix on a duplicate agent name (error 9008)
+  - fall back to the "default" group when the manager refuses the group list
+    (the user's group doesn't exist on the manager yet)
+  - fail fast on a rejected token
   - on persistent enrollment failure, abort *before* launchctl bootstrap
-    so we never throttle the daemon with no client.keys
+    so we never throttle a daemon that has no client.keys
   - retry launchctl bootstrap on transient I/O errors
 """
 import json
@@ -50,7 +49,19 @@ def harness(tmp_path, allow_subprocess):  # noqa: ARG001 — opts out of the sub
     pkg.write_text("fake")
 
     ossec_conf = tmp_path / "ossec.conf"
-    ossec_conf.write_text("<agent_name>placeholder</agent_name>\n")
+    ossec_conf.write_text(
+        "<ossec_config>\n"
+        "  <agent>\n"
+        "    <enrollment>\n"
+        "      <agent_name>placeholder</agent_name>\n"
+        "      <groups>placeholder</groups>\n"
+        "    </enrollment>\n"
+        "  </agent>\n"
+        "</ossec_config>\n"
+    )
+
+    token_file = tmp_path / "enroll.token"
+    token_file.write_text("FAKE-ENROLLMENT-TOKEN\n")
 
     client_keys = tmp_path / "client.keys"
     key_backup = tmp_path / "key_backup" / "wazuh_client.keys"
@@ -68,7 +79,6 @@ def harness(tmp_path, allow_subprocess):  # noqa: ARG001 — opts out of the sub
     # Defaults: every fake succeeds; tests override AGENT_AUTH_BODY /
     # LAUNCHCTL_BODY before invoking the script.
     _fake_bin(bins / "installer", 'exit 0\n')
-    _fake_bin(bins / "sed", 'exec /usr/bin/sed "$@"\n')
     _fake_bin(bins / "security", 'exit 0\n')
     _fake_bin(bins / "wazuh-control", 'exit 0\n')
 
@@ -77,6 +87,7 @@ def harness(tmp_path, allow_subprocess):  # noqa: ARG001 — opts out of the sub
         "bins": bins,
         "pkg": pkg,
         "ossec_conf": ossec_conf,
+        "token_file": token_file,
         "client_keys": client_keys,
         "key_backup": key_backup,
         "plist": plist,
@@ -89,18 +100,24 @@ def harness(tmp_path, allow_subprocess):  # noqa: ARG001 — opts out of the sub
 
 
 def _install_agent_auth_script(harness, body: str) -> None:
-    """Install a fake agent-auth that runs *body*. Body has access to:
+    """Install a fake wazuh-agent-auth that runs *body*. Body has access to:
       $AGENT_AUTH_CALLS - path to append call records to
       $CLIENT_KEYS      - path where it should write the key on success
-      $@                - the argv agent-auth was invoked with
+      $OSSEC_CONF       - the ossec.conf being enrolled from
+      $@                - the argv wazuh-agent-auth was invoked with
+    Each call record also captures the <agent_name>/<groups> in ossec.conf
+    at the moment of the call.
     """
     script = (
         f'AGENT_AUTH_CALLS={shquote(str(harness["agent_auth_calls"]))}\n'
         f'CLIENT_KEYS={shquote(str(harness["client_keys"]))}\n'
-        'echo "call: $*" >> "$AGENT_AUTH_CALLS"\n'
+        f'OSSEC_CONF={shquote(str(harness["ossec_conf"]))}\n'
+        'name=$(grep -o "<agent_name>[^<]*" "$OSSEC_CONF" | cut -d">" -f2)\n'
+        'groups=$(grep -o "<groups>[^<]*" "$OSSEC_CONF" | cut -d">" -f2)\n'
+        'echo "call: $* name=$name groups=$groups" >> "$AGENT_AUTH_CALLS"\n'
         + body
     )
-    _fake_bin(harness["bins"] / "agent-auth", script)
+    _fake_bin(harness["bins"] / "wazuh-agent-auth", script)
 
 
 def _install_launchctl_script(harness, body: str) -> None:
@@ -116,14 +133,14 @@ def shquote(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def _run(harness, extra_env=None):
+def _run(harness, extra_env=None, groups="default,drake-gmail.com"):
     env = os.environ.copy()
     env.update({
         "INSTALLER_BIN": str(harness["bins"] / "installer"),
-        "SED_BIN": str(harness["bins"] / "sed"),
+        "PERL_BIN": shutil.which("perl") or "/usr/bin/perl",
         "SECURITY_BIN": str(harness["bins"] / "security"),
         "LAUNCHCTL_BIN": str(harness["bins"] / "launchctl"),
-        "AGENT_AUTH_BIN": str(harness["bins"] / "agent-auth"),
+        "AGENT_AUTH_BIN": str(harness["bins"] / "wazuh-agent-auth"),
         "WAZUH_CONTROL_BIN": str(harness["bins"] / "wazuh-control"),
         "OSSEC_CONF_OVERRIDE": str(harness["ossec_conf"]),
         "CLIENT_KEYS_OVERRIDE": str(harness["client_keys"]),
@@ -133,6 +150,7 @@ def _run(harness, extra_env=None):
         # Keep retries cheap — script otherwise sleeps for many seconds.
         "BOOTSTRAP_SETTLE_SECONDS": "0",
         "BOOTSTRAP_RETRY_BACKOFF_SECONDS": "0",
+        "ENROLL_RETRY_SECONDS": "0",
     })
     if extra_env:
         env.update(extra_env)
@@ -141,8 +159,8 @@ def _run(harness, extra_env=None):
         "bash", str(SCRIPT),
         "--pkg-path", str(harness["pkg"]),
         "--agent-name", "MacBook-AABB",
-        "--agent-group", "drake-gmail.com",
-        "--manager", "dashboard.resisti.net",
+        "--agent-group", groups,
+        "--token-file", str(harness["token_file"]),
         "--status-file", str(harness["status_file"]),
         "--log-file", str(harness["log_file"]),
     ]
@@ -153,6 +171,13 @@ def _read_status(harness) -> dict:
     return json.loads(harness["status_file"].read_text())
 
 
+def _calls(harness) -> list:
+    return harness["agent_auth_calls"].read_text().strip().splitlines()
+
+
+_KEY_OK = 'printf "agent key" > "$CLIENT_KEYS"\nexit 0\n'
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -160,8 +185,7 @@ def _read_status(harness) -> dict:
 @pytest.mark.unit
 class TestSuccessPath:
     def test_first_try_enrollment_succeeds(self, harness):
-        _install_agent_auth_script(harness,
-            'printf "agent key" > "$CLIENT_KEYS"\nexit 0\n')
+        _install_agent_auth_script(harness, _KEY_OK)
         _install_launchctl_script(harness, 'exit 0\n')
 
         result = _run(harness)
@@ -172,12 +196,33 @@ class TestSuccessPath:
             "step": "done",
             "enrollment": "enrolled",
             "agent_name": "MacBook-AABB",
+            "groups": "default,drake-gmail.com",
         }
-        # agent-auth invoked once, no retry
-        calls = harness["agent_auth_calls"].read_text().strip().splitlines()
+        calls = _calls(harness)
         assert len(calls) == 1
+        # Enrolled from the token file with the pinned name + both groups.
+        assert f"--token-file {harness['token_file']}" in calls[0]
+        assert "name=MacBook-AABB groups=default,drake-gmail.com" in calls[0]
         # client.keys was backed up
         assert harness["key_backup"].exists()
+
+    def test_token_file_is_deleted(self, harness):
+        _install_agent_auth_script(harness, _KEY_OK)
+        _install_launchctl_script(harness, 'exit 0\n')
+        assert _run(harness).returncode == 0
+        assert not harness["token_file"].exists()
+
+    def test_inserts_enrollment_tags_when_package_wrote_none(self, harness):
+        harness["ossec_conf"].write_text(
+            "<ossec_config>\n  <agent>\n  </agent>\n</ossec_config>\n")
+        _install_agent_auth_script(harness, _KEY_OK)
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        assert _run(harness).returncode == 0
+        conf = harness["ossec_conf"].read_text()
+        assert "<agent_name>MacBook-AABB</agent_name>" in conf
+        assert "<groups>default,drake-gmail.com</groups>" in conf
+        assert conf.index("<enrollment>") < conf.index("</agent>")
 
     def test_enable_runs_before_bootstrap(self, harness):
         """Regression test: the uninstall path issues `launchctl disable
@@ -186,8 +231,7 @@ class TestSuccessPath:
         bootstrap fails with "5: Input/output error" until something re-enables
         the label. The postinstall script MUST issue `launchctl enable` before
         its bootstrap call, or fresh installs after an uninstall stay dead."""
-        _install_agent_auth_script(harness,
-            'printf "agent key" > "$CLIENT_KEYS"\nexit 0\n')
+        _install_agent_auth_script(harness, _KEY_OK)
         _install_launchctl_script(harness, 'exit 0\n')
 
         result = _run(harness)
@@ -213,18 +257,38 @@ class TestSuccessPath:
 
 
 @pytest.mark.unit
+class TestArgumentValidation:
+    @pytest.mark.parametrize("groups", ["default;rm -rf /", "default,", ",default", "a b"])
+    def test_rejects_unsafe_group_list(self, harness, groups):
+        _install_agent_auth_script(harness, _KEY_OK)
+        result = _run(harness, groups=groups)
+        assert result.returncode == 1
+        assert "Invalid agent group" in result.stderr
+        assert not harness["agent_auth_calls"].exists()
+
+    def test_missing_token_file_aborts(self, harness):
+        harness["token_file"].unlink()
+        _install_agent_auth_script(harness, _KEY_OK)
+        result = _run(harness)
+        assert result.returncode == 1
+        assert not harness["agent_auth_calls"].exists()
+
+
+_DUPLICATE = (
+    'echo "wazuh-agent-auth: ERROR 9008: Duplicate agent name: MacBook-AABB"\n'
+    'exit 4\n'
+)
+
+
+@pytest.mark.unit
 class TestDuplicateNameRetry:
     def test_retries_with_suffix_when_first_attempt_duplicates(self, harness):
         # First call: duplicate. Second call: write key, succeed.
-        _install_agent_auth_script(harness, '''
+        _install_agent_auth_script(harness, f'''
 n=$(wc -l < "$AGENT_AUTH_CALLS" | tr -d ' ')
 if [ "$n" = "1" ]; then
-    echo "agent-auth: ERROR: Duplicate agent name: MacBook-AABB. Unable to add agent (from manager)"
-    exit 1
-fi
-printf "agent key" > "$CLIENT_KEYS"
-exit 0
-''')
+{_DUPLICATE}fi
+{_KEY_OK}''')
         _install_launchctl_script(harness, 'exit 0\n')
 
         result = _run(harness)
@@ -232,18 +296,17 @@ exit 0
         status = _read_status(harness)
         assert status["status"] == "success"
         assert status["enrollment"] == "enrolled"
-        # Suffixed name reported
+        # Suffixed name reported, and pinned in ossec.conf for the retry
         assert status["agent_name"].startswith("MacBook-AABB-")
-        assert status["agent_name"] != "MacBook-AABB"
-        # Exactly two attempts
-        calls = harness["agent_auth_calls"].read_text().strip().splitlines()
+        calls = _calls(harness)
         assert len(calls) == 2
+        assert f"name={status['agent_name']} " in calls[1]
+        assert f"<agent_name>{status['agent_name']}</agent_name>" in harness["ossec_conf"].read_text()
+        # Groups untouched by a rename
+        assert status["groups"] == "default,drake-gmail.com"
 
     def test_all_attempts_duplicate_aborts_before_launchd(self, harness):
-        _install_agent_auth_script(harness, '''
-echo "agent-auth: ERROR: Duplicate agent name: MacBook-AABB. Unable to add agent (from manager)"
-exit 1
-''')
+        _install_agent_auth_script(harness, _DUPLICATE)
         _install_launchctl_script(harness, 'exit 0\n')
 
         result = _run(harness)
@@ -252,20 +315,80 @@ exit 1
         assert status["status"] == "failed"
         assert status["step"] == "enrollment"
         assert status["error"] == "duplicate_name"
-        # The crucial guarantee: launchctl was NEVER invoked, so we don't
-        # produce the bogus "Bootstrap failed: 5: Input/output error" we
-        # used to see in the field.
+        # The crucial guarantee: launchctl was NEVER invoked.
         assert not harness["launchctl_calls"].exists()
+        assert not harness["token_file"].exists()
+
+
+_REFUSED = 'echo "wazuh-agent-auth: enrollment refused"\nexit 4\n'
+
+
+@pytest.mark.unit
+class TestGroupFallback:
+    def test_falls_back_to_default_when_user_group_refused(self, harness):
+        # Refused while the user's group is listed; accepted with default only.
+        _install_agent_auth_script(harness, f'''
+if [ "$groups" != "default" ]; then
+{_REFUSED}fi
+{_KEY_OK}''')
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        result = _run(harness)
+        assert result.returncode == 0, result.stderr
+        status = _read_status(harness)
+        assert status["status"] == "success"
+        assert status["groups"] == "default"
+        calls = _calls(harness)
+        assert len(calls) == 2
+        assert "groups=default,drake-gmail.com" in calls[0]
+        assert calls[1].endswith("groups=default")
+        assert "<groups>default</groups>" in harness["ossec_conf"].read_text()
+
+    def test_refused_with_default_only_fails(self, harness):
+        _install_agent_auth_script(harness, _REFUSED)
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        result = _run(harness)
+        assert result.returncode == 1
+        status = _read_status(harness)
+        assert status["error"] == "enrollment_refused"
+        assert len(_calls(harness)) == 2  # user groups, then default only
+        assert not harness["launchctl_calls"].exists()
+
+    def test_default_only_install_never_retries_groups(self, harness):
+        _install_agent_auth_script(harness, _REFUSED)
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        result = _run(harness, groups="default")
+        assert result.returncode == 1
+        assert _read_status(harness)["error"] == "enrollment_refused"
+        assert len(_calls(harness)) == 1
+
+
+@pytest.mark.unit
+class TestTokenRejected:
+    def test_rejected_token_fails_fast(self, harness):
+        _install_agent_auth_script(harness,
+            'echo "wazuh-agent-auth: token rejected"\nexit 2\n')
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        result = _run(harness)
+        assert result.returncode == 1
+        status = _read_status(harness)
+        assert status["error"] == "token_rejected"
+        assert len(_calls(harness)) == 1
+        assert not harness["launchctl_calls"].exists()
+        assert not harness["token_file"].exists()
 
 
 @pytest.mark.unit
 class TestManagerUnreachable:
     @pytest.mark.parametrize("agent_auth_stderr", [
-        "Unable to connect to dashboard.resisti.net:1515",
+        "Unable to connect to dashboard.resisti.net:1517",
         "Connection refused",
         "Network is unreachable",
     ])
-    def test_unreachable_manager_aborts_with_reason(
+    def test_unreachable_manager_retries_then_aborts_with_reason(
         self, harness, agent_auth_stderr
     ):
         _install_agent_auth_script(harness, f'''
@@ -280,15 +403,27 @@ exit 1
         assert status["status"] == "failed"
         assert status["step"] == "enrollment"
         assert status["error"] == "manager_unreachable"
+        assert len(_calls(harness)) == 4  # transient: all attempts used
         # No launchd call — agent has no key, so starting it is pointless.
         assert not harness["launchctl_calls"].exists()
+
+    def test_transient_failure_then_success(self, harness):
+        _install_agent_auth_script(harness, f'''
+n=$(wc -l < "$AGENT_AUTH_CALLS" | tr -d ' ')
+if [ "$n" = "1" ]; then echo "Connection refused"; exit 1; fi
+{_KEY_OK}''')
+        _install_launchctl_script(harness, 'exit 0\n')
+
+        result = _run(harness)
+        assert result.returncode == 0, result.stderr
+        assert _read_status(harness)["status"] == "success"
+        assert len(_calls(harness)) == 2
 
 
 @pytest.mark.unit
 class TestLaunchdRetry:
     def test_transient_bootstrap_failure_retries_then_succeeds(self, harness):
-        _install_agent_auth_script(harness,
-            'printf "agent key" > "$CLIENT_KEYS"\nexit 0\n')
+        _install_agent_auth_script(harness, _KEY_OK)
         # bootstrap fails the first 2 attempts, succeeds on the 3rd.
         _install_launchctl_script(harness, '''
 if [ "$1" = "bootstrap" ]; then
@@ -313,8 +448,7 @@ exit 0
         assert len(bootstrap_calls) >= 3
 
     def test_persistent_bootstrap_failure_reports_launchd_error(self, harness):
-        _install_agent_auth_script(harness,
-            'printf "agent key" > "$CLIENT_KEYS"\nexit 0\n')
+        _install_agent_auth_script(harness, _KEY_OK)
         _install_launchctl_script(harness, '''
 if [ "$1" = "bootstrap" ]; then
     echo "Bootstrap failed: 5: Input/output error" >&2

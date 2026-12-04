@@ -24,16 +24,14 @@ from plugins.wazuh.config import (
     WAZUH_ENV_FILE,
     WAZUH_INSTALL_DIR,
     WAZUH_LAUNCHD_PLIST,
-    WAZUH_MANAGER,
-    WAZUH_MANAGER_PORT,
     WAZUH_PKG_ARCH_MAP,
-    WAZUH_PROTOCOL,
-    WAZUH_REGISTRATION_PORT,
     WAZUH_VERSION,
 )
+from plugins.wazuh.agent import enrollment
 from utils.i18n import get_text
 
 _WAZUH_CONTROL = f"{WAZUH_INSTALL_DIR}/bin/wazuh-control"
+_AGENT_AUTH = f"{WAZUH_INSTALL_DIR}/bin/wazuh-agent-auth"
 
 
 def _get_hardware_uuid():
@@ -99,6 +97,11 @@ def get_agent_group():
     return "default"
 
 
+def get_enrollment_groups():
+    """Groups to enroll into: 'default' plus the user's group."""
+    return enrollment.build_enrollment_groups(get_agent_group())
+
+
 def needs_reenrollment():
     """Return True if the agent was enrolled under a different email than the current user.
 
@@ -111,9 +114,6 @@ def needs_reenrollment():
         logger.info(f"[WAZUH] Enrollment mismatch: enrolled={enrolled!r} current={current!r}")
         return True
     return False
-
-
-_RESISTINE_API_BASE = "https://validate.resistine.net"
 
 
 def get_package_url():
@@ -253,13 +253,15 @@ def download_package(progress_callback=None, output_path=None):
 
 
 def write_env_file(agent_name, agent_group):
-    """Write the Wazuh environment file used during package installation."""
+    """Write the Wazuh environment file used during package installation.
+
+    Wazuh 5.0's pkg writes these into <agent><enrollment> in ossec.conf.
+    ``agent_group`` may be a comma-separated list. The enrollment token is
+    deliberately NOT written here (this file is world-readable in /tmp):
+    without it the package installs without enrolling, and the postinstall
+    script enrolls explicitly with wazuh-agent-auth --token-file.
+    """
     content = (
-        f"WAZUH_MANAGER='{WAZUH_MANAGER}'\n"
-        f"WAZUH_MANAGER_PORT='{WAZUH_MANAGER_PORT}'\n"
-        f"WAZUH_PROTOCOL='{WAZUH_PROTOCOL}'\n"
-        f"WAZUH_REGISTRATION_SERVER='{WAZUH_MANAGER}'\n"
-        f"WAZUH_REGISTRATION_PORT='{WAZUH_REGISTRATION_PORT}'\n"
         f"WAZUH_AGENT_NAME='{agent_name}'\n"
         f"WAZUH_AGENT_GROUP='{agent_group}'\n"
     )
@@ -534,11 +536,21 @@ def reenroll_agent():
     if not is_agent_installed():
         return (False, "Wazuh agent is not installed")
 
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        return (False, "No enrollment token configured")
+
     base = get_agent_name()
     new_name = f"{base}-{str(int(time.time()))[-6:]}"
-    group = get_agent_group()
-    agent_auth = f"{WAZUH_INSTALL_DIR}/bin/agent-auth"
-    ossec_conf = f"{WAZUH_INSTALL_DIR}/etc/ossec.conf"
+    enroll = enrollment.build_posix_enroll_script(
+        agent_auth=_AGENT_AUTH,
+        ossec_conf=f"{WAZUH_INSTALL_DIR}/etc/ossec.conf",
+        client_keys=_CLIENT_KEYS,
+        token_file=token_file,
+        agent_name=new_name,
+        groups=get_enrollment_groups(),
+        edit_cmd="/usr/bin/perl -pi -e",
+    )
 
     script = (
         # Stop cleanly so the new key is what gets loaded on restart.
@@ -546,32 +558,33 @@ def reenroll_agent():
         f"'{_WAZUH_CONTROL}' stop 2>/dev/null; "
         f"pkill -9 -f '/Library/Ossec/bin/wazuh-' 2>/dev/null; "
         # Purge the dead identity everywhere so nothing can restore it.
-        f"rm -f '{_CLIENT_KEYS}' '{_KEY_BACKUP}'; "
+        f"rm -f '{_KEY_BACKUP}'; "
         f"security delete-generic-password -s '{_KC_SERVICE}' -a '{_KC_ACCOUNT}' "
         f"'{_KEYCHAIN}' 2>/dev/null; "
-        # Register a brand-new agent identity (matches the postinstall flags).
-        f"'{agent_auth}' -m '{WAZUH_MANAGER}' -A '{new_name}' -G '{group}' 2>&1; "
-        # Enrollment must have produced a key — otherwise starting is pointless.
-        f"if [ ! -s '{_CLIENT_KEYS}' ]; then echo REENROLL_NO_KEY; exit 1; fi; "
-        f"chmod 640 '{_CLIENT_KEYS}' && chown root:wazuh '{_CLIENT_KEYS}'; "
-        # Persist the new name + a fresh key backup (file + Keychain).
-        f"/usr/bin/sed -i '' "
-        f"'s|<agent_name>.*</agent_name>|<agent_name>{new_name}</agent_name>|' "
-        f"'{ossec_conf}' 2>/dev/null || true; "
+        # Enroll a brand-new identity with the token (removes client.keys first).
+        f"{enroll}\n"
+        # No key = starting is pointless. exit 0: the result line reports it.
+        f"if [ \"$RS_ENROLLED\" -ne 1 ]; then exit 0; fi; "
+        # Fresh key backup (file + Keychain), then back up under launchd.
         f"cp '{_CLIENT_KEYS}' '{_KEY_BACKUP}' 2>/dev/null; "
         f"security add-generic-password -U -k '{_KEYCHAIN}' -s '{_KC_SERVICE}' "
         f"-a '{_KC_ACCOUNT}' -w \"$(cat '{_CLIENT_KEYS}')\" 2>/dev/null; "
-        # Bring it back up under launchd.
         f"launchctl enable system/com.wazuh.agent 2>/dev/null; "
         f"launchctl bootstrap system '{WAZUH_LAUNCHD_PLIST}' 2>/dev/null; "
-        f"echo REENROLL_OK"
+        f"true"
     )
-    success, output = _run_privileged(script, timeout=180)
-    if success and "REENROLL_OK" in output and "REENROLL_NO_KEY" not in output:
-        logger.info(f"Wazuh re-enrolled under fresh name {new_name}")
-        return (True, f"Re-enrolled as {new_name}")
+    try:
+        success, output = _run_privileged(script, timeout=180)
+    finally:
+        enrollment.remove_token_file(token_file)
+
+    result = enrollment.parse_enroll_result(output)
+    if success and result["result"] == enrollment.RESULT_ENROLLED:
+        name = result["name"] or new_name
+        logger.info(f"Wazuh re-enrolled under fresh name {name}")
+        return (True, f"Re-enrolled as {name}")
     logger.error(f"Wazuh re-enroll failed: {output!r}")
-    return (False, output or "Re-enrollment failed")
+    return (False, result["reason"] or output or "Re-enrollment failed")
 
 
 def _has_keychain_entry() -> bool:
@@ -602,7 +615,7 @@ def _get_script_path():
     return os.path.join(project_root, "scripts", "wazuh-postinstall-darwin.sh")
 
 
-def _launch_postinstall(pkg_path, agent_name, agent_group, restore_keys):
+def _launch_postinstall(pkg_path, agent_name, agent_group, restore_keys, token_file):
     """Launch the postinstall script with admin privileges via osascript.
 
     Copies the script to /tmp/ before execution because macOS Sequoia's
@@ -639,7 +652,7 @@ def _launch_postinstall(pkg_path, agent_name, agent_group, restore_keys):
         f"--pkg-path {shlex.quote(pkg_path)}",
         f"--agent-name {shlex.quote(agent_name)}",
         f"--agent-group {shlex.quote(agent_group)}",
-        f"--manager {shlex.quote(WAZUH_MANAGER)}",
+        f"--token-file {shlex.quote(token_file)}",
         f"--status-file {shlex.quote(status_file)}",
         f"--log-file {shlex.quote(log_file)}",
     ]
@@ -700,6 +713,14 @@ def full_install(progress_callback=None):
     detached from this process — survives app quit.  Python polls a
     status file to track progress.
     """
+    # 0. Without a token the agent can't enroll — fail before downloading or
+    #    asking for the admin password.
+    if not enrollment.has_enrollment_token():
+        logger.error("[WAZUH] Install aborted: no enrollment token configured")
+        if progress_callback:
+            progress_callback("Installation failed: no enrollment token configured")
+        return False
+
     # 1. Download
     if progress_callback:
         progress_callback("Downloading Wazuh agent...")
@@ -709,13 +730,19 @@ def full_install(progress_callback=None):
             progress_callback("Download failed")
         return False
 
-    # 2. Resolve agent name/group (group is auto-created server-side on enroll).
+    # 2. Resolve agent name + groups ("default" plus the user's group).
     agent_name = get_agent_name()
-    agent_group = get_agent_group()
+    agent_group = get_enrollment_groups()
 
     if not write_env_file(agent_name, agent_group):
         if progress_callback:
             progress_callback("Failed to write environment file")
+        return False
+
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        if progress_callback:
+            progress_callback("Installation failed: no enrollment token configured")
         return False
 
     # 3. Launch the standalone postinstall script with admin privileges.
@@ -727,9 +754,11 @@ def full_install(progress_callback=None):
     # request.  Server-side groups are auto-created on enroll; restoring a
     # stale client.keys would skip that.
     launched, status_file = _launch_postinstall(
-        pkg_path, agent_name, agent_group, restore_keys=False
+        pkg_path, agent_name, agent_group, restore_keys=False,
+        token_file=token_file,
     )
     if not launched:
+        enrollment.remove_token_file(token_file)
         logger.error("Failed to launch postinstall script (user cancelled or osascript error)")
         if progress_callback:
             progress_callback(get_text("wazuh.installation_failed"))
@@ -761,6 +790,7 @@ def full_install(progress_callback=None):
                 pass
             break
     else:
+        enrollment.remove_token_file(token_file)
         # Timeout — clean up status file and check if agent installed anyway
         try:
             os.unlink(status_file)
@@ -774,6 +804,9 @@ def full_install(progress_callback=None):
             return False
         logger.warning(get_text("wazuh.agent.wazuh_functions_darwin.poll_timed_out_but_agent"))
 
+    # The script deletes the token itself; this covers early exits.
+    enrollment.remove_token_file(token_file)
+
     if not success:
         error = details.get("error", "unknown error")
         logger.error(f"Postinstall script failed: {error}")
@@ -782,12 +815,17 @@ def full_install(progress_callback=None):
         return False
 
     # Log enrollment outcome for diagnostics
-    enrollment = details.get("enrollment", "")
-    if enrollment == "restored":
+    enroll_state = details.get("enrollment", "")
+    if enroll_state == "restored":
         logger.info("[WAZUH] Existing enrollment key restored — agent will reconnect as same agent")
-    elif enrollment == "enrolled":
+    elif enroll_state == "enrolled":
         logger.info("[WAZUH] Fresh enrollment succeeded — new agent registered on manager")
-    elif enrollment == "enroll_failed":
+        if "," not in details.get("groups", ","):
+            logger.warning(
+                f"[WAZUH] Enrolled into {details.get('groups')!r} only — the "
+                "user's group does not exist on the manager yet"
+            )
+    elif enroll_state == "enroll_failed":
         logger.warning(get_text("wazuh.agent.wazuh_functions_darwin.wazuh_agent_auth_enrollment_failed"))
 
     # Verify the agent is actually running via launchd

@@ -24,26 +24,24 @@ from plugins.wazuh.config import (
     LINUX_WAZUH_RPM_URL,
     LINUX_PKG_ARCH_MAP_DEB,
     LINUX_PKG_ARCH_MAP_RPM,
-    WAZUH_MANAGER,
-    WAZUH_MANAGER_PORT,
-    WAZUH_PROTOCOL,
-    WAZUH_REGISTRATION_PORT,
     LINUX_WAZUH_DIR,
 )
+from plugins.wazuh.agent import enrollment
 from utils.i18n import get_text
 
-# Deployment-variable prefix passed to the package installer.  Carries the
-# manager address, ports, protocol, agent name, and group so the package's
-# preinstall hook patches ossec.conf accordingly.
-def _deploy_env(agent_name, agent_group):
+_AGENT_AUTH = f"{LINUX_WAZUH_DIR}/bin/wazuh-agent-auth"
+_OSSEC_CONF = f"{LINUX_WAZUH_DIR}/etc/ossec.conf"
+
+
+# Deployment variables passed to the package installer. Wazuh 5.0 packages
+# write these into <agent><enrollment> in ossec.conf. The enrollment token is
+# deliberately NOT passed here: without it the package installs but does not
+# enroll, and we enroll explicitly with wazuh-agent-auth so we can react to
+# the result (see plugins/wazuh/agent/enrollment.py).
+def _deploy_env(agent_name, groups):
     return (
-        f"WAZUH_MANAGER='{WAZUH_MANAGER}' "
-        f"WAZUH_MANAGER_PORT='{WAZUH_MANAGER_PORT}' "
-        f"WAZUH_PROTOCOL='{WAZUH_PROTOCOL}' "
-        f"WAZUH_REGISTRATION_SERVER='{WAZUH_MANAGER}' "
-        f"WAZUH_REGISTRATION_PORT='{WAZUH_REGISTRATION_PORT}' "
         f"WAZUH_AGENT_NAME='{agent_name}' "
-        f"WAZUH_AGENT_GROUP='{agent_group}'"
+        f"WAZUH_AGENT_GROUP='{groups}'"
     )
 
 def run_privileged_command(command, timeout=120):
@@ -123,11 +121,19 @@ def get_agent_name():
 def get_agent_group():
     """Return the user's email with '@' replaced by '.' to match the
     canonical group name created by /verify-otp.
+
+    Stripped to the Wazuh-safe charset because the value is interpolated
+    into a privileged shell script.
     """
     email = settings.get("auth", "email", "default")
     if email and email != "default":
-        return email.replace("@", ".")
+        return re.sub(r"[^A-Za-z0-9.\-_]", "", email.replace("@", ".")) or "default"
     return "default"
+
+
+def get_enrollment_groups():
+    """Groups to enroll into: 'default' plus the user's group."""
+    return enrollment.build_enrollment_groups(get_agent_group())
 
 def needs_reenrollment():
     enrolled = settings.get("wazuh", "enrolled_email", "")
@@ -135,57 +141,6 @@ def needs_reenrollment():
     if enrolled and current and enrolled != current:
         return True
     return False
-
-def _set_ossec_agent_name(ossec_conf, agent_name):
-    """Shell that pins wazuh-agentd's enrollment <agent_name> in ossec.conf.
-
-    The stock Wazuh agent config ships with NO <agent_name> — and often no
-    <enrollment> block at all (e.g. the RPM's CentOS-profile config) — so a
-    plain sed-replace is a no-op and wazuh-agentd's built-in auto-enrollment
-    falls back to the bare hostname ('archlinux' instead of the unique
-    'archlinux-<uuid>'). Worst on Arch, where bsdtar extraction runs no postinst
-    to apply WAZUH_AGENT_NAME. Handle all three shapes:
-
-      1. <agent_name> already present  -> replace it
-      2. <enrollment> present, no name -> insert <agent_name> into it
-      3. neither                       -> insert a full <enrollment> block
-                                          before </client>
-    """
-    return (
-        f"if grep -q '<agent_name>' '{ossec_conf}'; then "
-        f"sed -i 's|<agent_name>.*</agent_name>|<agent_name>{agent_name}</agent_name>|' '{ossec_conf}'; "
-        f"elif grep -q '<enrollment>' '{ossec_conf}'; then "
-        f"sed -i 's|<enrollment>|<enrollment>\\n      <agent_name>{agent_name}</agent_name>|' '{ossec_conf}'; "
-        f"else "
-        f"sed -i 's|</client>|  <enrollment>\\n      <agent_name>{agent_name}</agent_name>\\n    </enrollment>\\n  </client>|' '{ossec_conf}'; "
-        f"fi"
-    )
-
-
-def _set_ossec_enrollment(ossec_conf, agent_name, agent_group):
-    """Pin BOTH <agent_name> and <groups> in the <enrollment> block.
-
-    agent-auth's -A/-G only set the name/group for that one explicit
-    registration. wazuh-agentd's built-in auto-enrollment (which fires on a
-    plain restart with no valid key — e.g. a region switch or key wipe) reads
-    <enrollment><agent_name>/<groups> from ossec.conf instead. The stock config
-    has neither tag, so auto-enrollment lands under the bare hostname with NO
-    group. Setting both here keeps every enrollment path (explicit or auto) on
-    the same unique name AND the correct group. Runs after _set_ossec_agent_name
-    so the <enrollment> block is guaranteed to exist for the <groups> insert.
-    """
-    return (
-        _set_ossec_agent_name(ossec_conf, agent_name)
-        + "\n"
-        + (
-            f"if grep -q '<groups>' '{ossec_conf}'; then "
-            f"sed -i 's|<groups>.*</groups>|<groups>{agent_group}</groups>|' '{ossec_conf}'; "
-            f"else "
-            f"sed -i 's|<enrollment>|<enrollment>\\n      <groups>{agent_group}</groups>|' '{ossec_conf}'; "
-            f"fi"
-        )
-    )
-
 
 def _make_agent_state_readable():
     """Best-effort shell to let the (non-root) app read the agent's live state.
@@ -492,75 +447,121 @@ def remove_agent(wipe_keys: bool = False):
         logger.error(f"Failed to remove Wazuh agent: {output}")
     return success
 
+def _enroll_script(token_file, agent_name, groups, force=False):
+    return enrollment.build_posix_enroll_script(
+        agent_auth=_AGENT_AUTH,
+        ossec_conf=_OSSEC_CONF,
+        client_keys=_CLIENT_KEYS,
+        token_file=token_file,
+        agent_name=agent_name,
+        groups=groups,
+        edit_cmd="sed -i",
+        force=force,
+    )
+
+
+def _key_backup_script():
+    backup_dir = os.path.dirname(_KEY_BACKUP)
+    return (
+        f"mkdir -p '{backup_dir}' && cp '{_CLIENT_KEYS}' '{_KEY_BACKUP}' 2>/dev/null; "
+        f"chown {os.getuid()}:{os.getgid()} '{_KEY_BACKUP}' 2>/dev/null; true"
+    )
+
+
 def full_install(progress_callback=None):
+    """Download, install and enroll the Wazuh 5.0 agent in one privileged run."""
+    # Without a token the agent can't enroll — fail before downloading or
+    # prompting for a password.
+    if not enrollment.has_enrollment_token():
+        logger.error("[WAZUH] Install aborted: no enrollment token configured")
+        if progress_callback:
+            progress_callback("Installation failed: no enrollment token configured")
+        return False
+
     pkg_path = download_package(progress_callback)
     if not pkg_path:
-        if progress_callback: progress_callback("Download failed")
+        if progress_callback:
+            progress_callback("Download failed")
         return False
-        
+
     agent_name = get_agent_name()
-    agent_group = get_agent_group()
+    groups = get_enrollment_groups()
 
     os_type = _get_os_info()
-    ossec_conf = f"{LINUX_WAZUH_DIR}/etc/ossec.conf"
-    install_cmd = ""
-    deploy_env = _deploy_env(agent_name, agent_group)
+    deploy_env = _deploy_env(agent_name, groups)
     if os_type == "deb":
         install_cmd = f"{deploy_env} dpkg -i '{pkg_path}'"
     elif os_type == "rpm":
         install_cmd = f"{deploy_env} rpm -ihv '{pkg_path}'"
     elif os_type == "arch":
-        # No postinst runs when extracting with bsdtar — create the wazuh user/group, extract,
-        # fix ownership, then stamp manager + group into ossec.conf manually
+        # No postinst runs when extracting with bsdtar — create the wazuh
+        # user/group, extract and fix ownership. Name + groups are pinned in
+        # ossec.conf by the enrollment script; the manager address comes from
+        # the token via wazuh-agent-auth.
         install_cmd = (
             "(getent group wazuh >/dev/null || groupadd --system wazuh) && "
             "(getent passwd wazuh >/dev/null || useradd --system --no-create-home "
             "--home /var/ossec --shell /sbin/nologin -g wazuh wazuh) && "
             f"bsdtar -xpf '{pkg_path}' -C / && "
-            "chown -R wazuh:wazuh /var/ossec && "
-            f"sed -i \"s|<address>.*</address>|<address>{WAZUH_MANAGER}</address>|\" '{ossec_conf}' && "
-            f"sed -i \"s|<groups>.*</groups>|<groups>{agent_group}</groups>|\" '{ossec_conf}'"
+            "chown -R wazuh:wazuh /var/ossec"
         )
+    else:
+        logger.error("Unsupported Linux distribution for Wazuh install")
+        if progress_callback:
+            progress_callback(get_text("wazuh.installation_failed"))
+        return False
 
-    agent_auth = f"{LINUX_WAZUH_DIR}/bin/agent-auth"
-    backup_dir = os.path.dirname(_KEY_BACKUP)
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        if progress_callback:
+            progress_callback("Installation failed: no enrollment token configured")
+        return False
 
-    # Always re-enroll so the manager receives the group on every install.
-    # The key backup is still written for future repair/recovery flows.
-    # -p is the port flag; -P (uppercase) is the password-FILE path — passing
-    # the port to -P is a no-op that only works because 1515 is the default.
-    enrollment_script = f"""
-            rm -f '{_CLIENT_KEYS}'
-            '{agent_auth}' -m '{WAZUH_MANAGER}' -p '{WAZUH_REGISTRATION_PORT}' -A '{agent_name}' -G '{agent_group}'
-            mkdir -p '{backup_dir}' && cp '{_CLIENT_KEYS}' '{_KEY_BACKUP}'
-            chown {os.getuid()}:{os.getgid()} '{_KEY_BACKUP}' 2>/dev/null
-        """
-
+    # Stop on install failure; only start the agent once it holds a key.
+    # Failures exit 0 on purpose: the outcome is reported via the
+    # ENROLL_RESULT line, and a non-zero exit would make
+    # run_privileged_command fall back from pkexec to sudo and re-run it all.
     script = f"""
-        {install_cmd}
-        {_set_ossec_enrollment(ossec_conf, agent_name, agent_group)}
-        {enrollment_script}
+        {install_cmd} || {{ echo ENROLL_RESULT=failed REASON=install_pkg; rm -f '{token_file}'; exit 0; }}
+        systemctl stop wazuh-agent 2>/dev/null
+        {_enroll_script(token_file, agent_name, groups)}
+        if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi
+        {_key_backup_script()}
         systemctl daemon-reload
         systemctl enable wazuh-agent
         systemctl restart wazuh-agent
         sleep 2
         {_make_agent_state_readable()}
     """
-    
+
     if progress_callback:
         progress_callback("Installing Wazuh agent (admin password required)...")
-        
-    success, output = run_privileged_command(["sh", "-c", script])
-    
-    if success or is_agent_installed():
+
+    try:
+        success, output = run_privileged_command(["sh", "-c", script], timeout=300)
+    finally:
+        enrollment.remove_token_file(token_file)
+
+    result = enrollment.parse_enroll_result(output)
+    logger.info(f"[WAZUH] install ok={success} enrollment={result}")
+
+    if success and result["result"] == enrollment.RESULT_ENROLLED:
+        if result["groups"] and "," not in result["groups"]:
+            logger.warning(
+                f"[WAZUH] Enrolled into {result['groups']!r} only — the user's "
+                "group does not exist on the manager yet"
+            )
         settings.set("wazuh", "enrolled_email", settings.get("auth", "email", ""))
         if progress_callback:
             progress_callback("Wazuh agent installed and running")
         return True
-        
+
+    reason = result["reason"] or "install_failed"
+    logger.error(f"[WAZUH] Install/enrollment failed: {reason} output={output!r}")
     if progress_callback:
-        progress_callback(get_text("wazuh.installation_failed"))
+        progress_callback(f"Installation failed: {reason}")
     return False
+
 
 def reenroll_agent():
     """Force a fresh manager registration to recover a dead/invalid key.
@@ -576,33 +577,35 @@ def reenroll_agent():
     if not is_agent_installed():
         return (False, "Wazuh agent is not installed")
 
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        return (False, "No enrollment token configured")
+
     base = get_agent_name()
     new_name = f"{base}-{str(int(time.time()))[-6:]}"
-    group = get_agent_group()
-    agent_auth = f"{LINUX_WAZUH_DIR}/bin/agent-auth"
-    ossec_conf = f"{LINUX_WAZUH_DIR}/etc/ossec.conf"
-    backup_dir = os.path.dirname(_KEY_BACKUP)
+    groups = get_enrollment_groups()
 
     script = f"""
         systemctl stop wazuh-agent 2>/dev/null
         pkill -9 -f '{LINUX_WAZUH_DIR}/bin/wazuh-' 2>/dev/null
-        rm -f '{_CLIENT_KEYS}' '{_KEY_BACKUP}'
-        '{agent_auth}' -m '{WAZUH_MANAGER}' -p '{WAZUH_REGISTRATION_PORT}' -A '{new_name}' -G '{group}'
-        if [ ! -s '{_CLIENT_KEYS}' ]; then echo REENROLL_NO_KEY; exit 1; fi
-        chmod 640 '{_CLIENT_KEYS}'
-        chown wazuh:wazuh '{_CLIENT_KEYS}' 2>/dev/null || chown root:wazuh '{_CLIENT_KEYS}' 2>/dev/null
-        {_set_ossec_enrollment(ossec_conf, new_name, group)}
-        mkdir -p '{backup_dir}'; cp '{_CLIENT_KEYS}' '{_KEY_BACKUP}' 2>/dev/null
-        chown {os.getuid()}:{os.getgid()} '{_KEY_BACKUP}' 2>/dev/null
+        rm -f '{_KEY_BACKUP}'
+        {_enroll_script(token_file, new_name, groups)}
+        if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi  # see full_install
+        {_key_backup_script()}
         systemctl enable wazuh-agent 2>/dev/null
         systemctl restart wazuh-agent
         sleep 2
         {_make_agent_state_readable()}
-        echo REENROLL_OK
     """
-    success, output = run_privileged_command(["sh", "-c", script])
-    if success and "REENROLL_NO_KEY" not in (output or ""):
-        logger.info(f"Wazuh re-enrolled under fresh name {new_name}")
-        return (True, f"Re-enrolled as {new_name}")
+    try:
+        success, output = run_privileged_command(["sh", "-c", script])
+    finally:
+        enrollment.remove_token_file(token_file)
+
+    result = enrollment.parse_enroll_result(output)
+    if success and result["result"] == enrollment.RESULT_ENROLLED:
+        name = result["name"] or new_name
+        logger.info(f"Wazuh re-enrolled under fresh name {name}")
+        return (True, f"Re-enrolled as {name}")
     logger.error(f"Wazuh re-enroll failed: {output!r}")
-    return (False, output or "Re-enrollment failed")
+    return (False, result["reason"] or output or "Re-enrollment failed")

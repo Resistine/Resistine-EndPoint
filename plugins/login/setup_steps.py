@@ -783,6 +783,10 @@ _WZ_REASON_KEYS = {
     "duplicate_name": "login.setup_steps.reason_duplicate_name",
     "manager_unreachable": "login.setup_steps.reason_manager_unreachable",
     "enroll_failed": "login.setup_steps.enrollment_with_the_monitoring",
+    "no_enrollment_token": "login.setup_steps.reason_no_enrollment_token",
+    "token_rejected": "login.setup_steps.reason_token_rejected",
+    "enrollment_refused": "login.setup_steps.reason_enrollment_refused",
+    "ca_not_established": "login.setup_steps.reason_ca_not_established",
 }
 
 

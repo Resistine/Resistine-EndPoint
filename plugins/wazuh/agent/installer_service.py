@@ -18,6 +18,7 @@ from utils import settings
 from utils.logger import logger
 
 from plugins.wazuh.config import WAZUH_VERSION
+from plugins.wazuh.agent import enrollment as enrollment_tokens
 from utils.i18n import get_text
 
 # ---------------------------------------------------------------------------
@@ -121,8 +122,8 @@ def trigger_install(app) -> bool:
     """
     from plugins.wazuh.agent.wazuh_functions_darwin import (
         _launch_postinstall,
-        get_agent_group,
         get_agent_name,
+        get_enrollment_groups,
         write_env_file,
     )
 
@@ -133,24 +134,40 @@ def trigger_install(app) -> bool:
             return False
         _set_state(STATE_INSTALLING)
 
+    # Wazuh 5.0 agents can only enroll with a token: fail before the admin
+    # prompt rather than installing an agent that can never connect.
+    if not enrollment_tokens.has_enrollment_token():
+        _fail(STATE_INSTALL_FAILED, "no_enrollment_token")
+        return False
+
     pkg_path = settings.get(_NAMESPACE, "pkg_cached_path", _CACHED_PKG)
     if not os.path.isfile(pkg_path):
         _fail(STATE_INSTALL_FAILED, "pkg_corrupted")
         return False
 
-    # Prepare agent identity (group is auto-created server-side on enroll).
+    # Agent identity: "default" plus the user's group. If the user's group
+    # doesn't exist on the manager yet, the postinstall script falls back to
+    # "default" alone.
     agent_name = get_agent_name()
-    agent_group = get_agent_group()
+    agent_group = get_enrollment_groups()
 
     if not write_env_file(agent_name, agent_group):
         _fail(STATE_INSTALL_FAILED, "script_failed")
         return False
 
-    # Always re-enroll so the manager receives the group on every install.
+    token_file = enrollment_tokens.write_token_file()
+    if not token_file:
+        _fail(STATE_INSTALL_FAILED, "no_enrollment_token")
+        return False
+
+    # Always re-enroll so the manager records the current name + groups.
+    # The postinstall script deletes the token file when it exits.
     launched, status_file = _launch_postinstall(
-        pkg_path, agent_name, agent_group, restore_keys=False
+        pkg_path, agent_name, agent_group, restore_keys=False,
+        token_file=token_file,
     )
     if not launched:
+        enrollment_tokens.remove_token_file(token_file)
         _fail(STATE_INSTALL_FAILED, "user_canceled")
         return False
 

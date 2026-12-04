@@ -1,7 +1,7 @@
 """
 Integration tests for the Wazuh agent lifecycle.
 
-Covers the chain: email login → get_agent_group → create_wazuh_group →
+Covers the chain: email login → get_agent_group → enrollment groups →
 get_agent_name → write_env_file → status checks.
 
 All subprocess, os, and HTTP calls are mocked.
@@ -99,46 +99,6 @@ class TestReenrollment:
 
 
 # ===========================================================================
-# Group API integration
-# ===========================================================================
-@pytest.mark.integration
-class TestWazuhGroupApi:
-    @patch("requests.post")
-    def test_group_created_on_first_install(self, mock_post, isolated_settings):
-        isolated_settings.set("auth", "email", "user@example.com")
-        mock_post.return_value = MagicMock(status_code=200, text="created")
-        from plugins.wazuh.agent.wazuh_functions_darwin import (
-            create_wazuh_group,
-            get_agent_group,
-        )
-        group = get_agent_group()
-        result = create_wazuh_group(group)
-        assert result is True
-        call_params = mock_post.call_args[1]["params"]
-        assert call_params["name"] == "user.example.com"
-
-    @patch("requests.post")
-    def test_group_creation_idempotent(self, mock_post, isolated_settings):
-        """Second call with same group name (409) should still succeed."""
-        isolated_settings.set("auth", "email", "user@example.com")
-        mock_post.return_value = MagicMock(status_code=409, text="already exists")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group
-        assert create_wazuh_group("user.example.com") is True
-
-    @patch("requests.post")
-    def test_group_fallback_to_default_on_failure(self, mock_post, isolated_settings):
-        """full_install falls back to 'default' group if create_wazuh_group fails."""
-        isolated_settings.set("auth", "email", "user@example.com")
-        # Simulate create group failure
-        mock_post.return_value = MagicMock(status_code=500, text="Internal Server Error")
-        from plugins.wazuh.agent.wazuh_functions_darwin import create_wazuh_group, get_agent_group
-        group = get_agent_group()
-        result = create_wazuh_group(group)
-        assert result is False
-        # Caller (full_install) would use "default" as fallback
-
-
-# ===========================================================================
 # Status detection
 # ===========================================================================
 @pytest.mark.integration
@@ -174,15 +134,17 @@ class TestWazuhStatus:
 # ===========================================================================
 @pytest.mark.integration
 class TestEnvFileWriting:
-    def test_env_file_has_manager_address(self, tmp_path):
+    def test_env_file_has_no_manager_or_token(self, tmp_path):
+        """Wazuh 5.0: the manager address comes from the enrollment token,
+        and the token itself must never land in this world-readable file."""
         env_file = tmp_path / "wazuh_envs"
         with patch("plugins.wazuh.agent.wazuh_functions_darwin.WAZUH_ENV_FILE", str(env_file)):
             from plugins.wazuh.agent import wazuh_functions_darwin as wf
-            wf.write_env_file("test-agent", "user.example.com")
+            wf.write_env_file("test-agent", "default,user.example.com")
         content = env_file.read_text()
-        assert "WAZUH_MANAGER" in content
-        from plugins.wazuh.config import WAZUH_MANAGER
-        assert WAZUH_MANAGER in content
+        assert "WAZUH_MANAGER" not in content
+        assert "TOKEN" not in content
+        assert "WAZUH_AGENT_GROUP='default,user.example.com'" in content
 
     def test_env_file_has_agent_name(self, tmp_path):
         env_file = tmp_path / "wazuh_envs"

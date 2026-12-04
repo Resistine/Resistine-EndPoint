@@ -23,24 +23,20 @@ from utils.windows_admin import is_admin as _is_admin  # noqa: F401
 from utils.windows_admin import run_privileged as _run_privileged
 
 from plugins.wazuh.config import (
-    WAZUH_MANAGER,
-    WAZUH_MANAGER_PORT,
-    WAZUH_PROTOCOL,
-    WAZUH_REGISTRATION_PORT,
+    WAZUH_DEFAULT_GROUP,
     WINDOWS_WAZUH_MSI_URL,
     WINDOWS_WAZUH_DIR,
     WINDOWS_SYSMON_ZIP_URL,
     WINDOWS_SYSMON_CONFIG_URL,
 )
+from plugins.wazuh.agent import enrollment
 from utils.i18n import get_text
 
 _OSSEC_CONF = os.path.join(WINDOWS_WAZUH_DIR, "ossec.conf")
 _CLIENT_KEYS = os.path.join(WINDOWS_WAZUH_DIR, "client.keys")
 _KEY_BACKUP = os.path.join(os.environ.get("APPDATA", ""), "Resistine", "wazuh_client.keys")
-_AGENT_AUTH = os.path.join(WINDOWS_WAZUH_DIR, "agent-auth.exe")
+_AGENT_AUTH = os.path.join(WINDOWS_WAZUH_DIR, "wazuh-agent-auth.exe")
 _SERVICE_NAME = "WazuhSvc"
-
-_RESISTINE_API_BASE = "https://validate.resistine.net"
 
 # Sysmon paths
 _SYSMON_DIR = os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Resistine", "Sysmon")
@@ -112,6 +108,11 @@ def get_agent_group():
         if sanitized:
             return sanitized
     return "default"
+
+
+def get_enrollment_groups():
+    """Groups to enroll into: 'default' plus the user's group."""
+    return enrollment.build_enrollment_groups(get_agent_group())
 
 
 def needs_reenrollment():
@@ -383,30 +384,10 @@ def download_package(progress_callback=None):
     return None
 
 
-def _ensure_ossec_address():
-    """Patch ossec.conf if the manager address is wrong (e.g. left as 0.0.0.0 by MSI)."""
-    try:
-        with open(_OSSEC_CONF, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-        if f"<address>{WAZUH_MANAGER}</address>" in content:
-            return
-    except Exception:
-        return
-    logger.warning(f"ossec.conf has wrong manager address — patching to {WAZUH_MANAGER}")
-    patch_cmd = (
-        f"(Get-Content '{_OSSEC_CONF}') "
-        f"-replace '<address>.*</address>', '<address>{WAZUH_MANAGER}</address>' | "
-        f"Set-Content '{_OSSEC_CONF}'"
-    )
-    _run_privileged(patch_cmd)
-
-
 def start_agent():
     """Start the Wazuh agent Windows service."""
     if get_agent_status() == "Running":
         return True
-
-    _ensure_ossec_address()
 
     # Restore key if missing
     if os.path.exists(_KEY_BACKUP) and not os.path.exists(_CLIENT_KEYS):
@@ -472,6 +453,129 @@ def restore_client_key_if_needed():
     return success
 
 
+_ENROLL_PS_TEMPLATE = r"""
+$rsConf = '__CONF__'
+$rsAuth = '__AUTH__'
+$rsToken = '__TOKEN__'
+$rsResult = '__RESULT__'
+$rsBase = '__NAME__'
+$rsName = $rsBase
+$rsGroups = '__GROUPS__'
+$rsEnrolled = $false
+$rsReason = 'enroll_failed'
+function Set-RsConf {
+    if (-not (Test-Path $rsConf)) { return }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $c = [System.IO.File]::ReadAllText($rsConf, $enc)
+    if ($c -match '<agent_name>') {
+        $c = $c -replace '<agent_name>[^<]*</agent_name>', "<agent_name>$rsName</agent_name>"
+    } elseif ($c -match '<enrollment>') {
+        $c = $c -replace '<enrollment>', "<enrollment>`r`n      <agent_name>$rsName</agent_name>"
+    } else {
+        $c = $c -replace '</agent>', "  <enrollment>`r`n      <agent_name>$rsName</agent_name>`r`n    </enrollment>`r`n  </agent>"
+    }
+    if ($c -match '<groups>') {
+        $c = $c -replace '<groups>[^<]*</groups>', "<groups>$rsGroups</groups>"
+    } else {
+        $c = $c -replace '<enrollment>', "<enrollment>`r`n      <groups>$rsGroups</groups>"
+    }
+    [System.IO.File]::WriteAllText($rsConf, $c, $enc)
+}
+if (-not (Test-Path $rsAuth)) {
+    $rsReason = 'agent_auth_missing'
+} else {
+    Remove-Item -Path '__KEYS__' -Force -ErrorAction SilentlyContinue
+    Set-RsConf
+    for ($i = 1; $i -le __MAX__; $i++) {
+        $rsOut = (& $rsAuth __FORCE__--token-file $rsToken 2>&1 | Out-String)
+        $rsRc = $LASTEXITCODE
+        if ($rsRc -eq 0) { $rsEnrolled = $true; break }
+        if ($rsOut -match '9008|duplicate.*name') {
+            $rsReason = 'duplicate_name'
+            $rsName = "$rsBase-" + ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() % 1000000) + "-$i"
+            Set-RsConf
+            continue
+        }
+        if ($rsRc -eq 2) { $rsReason = 'token_rejected'; break }
+        if ($rsRc -eq 4) {
+            if ($rsGroups -ne '__DEFAULT__') { $rsGroups = '__DEFAULT__'; Set-RsConf; continue }
+            $rsReason = 'enrollment_refused'
+            break
+        }
+        if ($rsRc -eq 3) { $rsReason = 'ca_not_established' } else { $rsReason = "enroll_rc_$rsRc" }
+        if ($rsOut -match 'onnection refused|nreachable|nable to connect|timed out|esolve') {
+            $rsReason = 'manager_unreachable'
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+Remove-Item -Path $rsToken -Force -ErrorAction SilentlyContinue
+if ($rsEnrolled) {
+    $rsLine = "ENROLL_RESULT=__ENROLLED__ NAME=$rsName GROUPS=$rsGroups"
+} else {
+    $rsLine = "ENROLL_RESULT=__FAILED__ REASON=$rsReason NAME=$rsName GROUPS=$rsGroups"
+}
+Set-Content -Path $rsResult -Value $rsLine -Encoding ascii
+"""
+
+
+def _enroll_ps(token_file, result_file, agent_name, groups, force=False):
+    """PowerShell that enrolls the agent with wazuh-agent-auth --token-file.
+
+    Mirrors enrollment.build_posix_enroll_script: pins <agent_name>/<groups>
+    in ossec.conf, retries on duplicate name / transient errors, falls back to
+    the default group when the manager refuses the user's group, deletes the
+    token file, and writes one ENROLL_RESULT line to ``result_file`` (the
+    elevated process's stdout is not captured, so the result goes to a file).
+    Sets $rsEnrolled for the steps that follow in the same script.
+    """
+    if not enrollment.is_safe_name(agent_name):
+        raise ValueError(f"unsafe agent name: {agent_name!r}")
+    if not all(enrollment.is_safe_name(g) for g in groups.split(",")):
+        raise ValueError(f"unsafe group list: {groups!r}")
+    for path in (token_file, result_file):
+        if "'" in path:
+            raise ValueError(f"unsupported path: {path!r}")
+    replacements = {
+        "__CONF__": _OSSEC_CONF,
+        "__AUTH__": _AGENT_AUTH,
+        "__TOKEN__": token_file,
+        "__RESULT__": result_file,
+        "__KEYS__": _CLIENT_KEYS,
+        "__NAME__": agent_name,
+        "__GROUPS__": groups,
+        "__DEFAULT__": WAZUH_DEFAULT_GROUP,
+        "__MAX__": str(enrollment.MAX_ENROLL_ATTEMPTS),
+        "__FORCE__": "--force-enroll " if force else "",
+        "__ENROLLED__": enrollment.RESULT_ENROLLED,
+        "__FAILED__": enrollment.RESULT_FAILED,
+    }
+    ps = _ENROLL_PS_TEMPLATE
+    for key, value in replacements.items():
+        ps = ps.replace(key, value)
+    return ps
+
+
+def _new_result_file():
+    """Path (in the user's temp dir) for the elevated script's ENROLL_RESULT."""
+    fd, path = tempfile.mkstemp(prefix="resistine-wazuh-", suffix=".result")
+    os.close(fd)
+    return path
+
+
+def _read_result_file(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return enrollment.parse_enroll_result(f.read())
+    except OSError:
+        return enrollment.parse_enroll_result("")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def reenroll_agent():
     """Force a fresh manager registration to recover a dead/invalid key.
 
@@ -484,35 +588,36 @@ def reenroll_agent():
     if not is_agent_installed():
         return (False, "Wazuh agent is not installed")
 
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        return (False, "No enrollment token configured")
+
     base = get_agent_name()
     new_name = f"{base}-{str(int(time.time()))[-6:]}"
-    group = get_agent_group()
+    result_file = _new_result_file()
 
-    script = (
-        f"Stop-Service -Name '{_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue; "
-        f"Remove-Item -Path '{_CLIENT_KEYS}','{_KEY_BACKUP}' -Force "
-        f"-ErrorAction SilentlyContinue; "
-        f"if (Test-Path '{_AGENT_AUTH}') {{ & '{_AGENT_AUTH}' -m '{WAZUH_MANAGER}' "
-        f"-p '{WAZUH_REGISTRATION_PORT}' -A '{new_name}' -G '{group}' }}; "
-        f"if (-not (Test-Path '{_CLIENT_KEYS}') -or "
-        f"((Get-Item '{_CLIENT_KEYS}').Length -eq 0)) "
-        f"{{ Write-Output 'REENROLL_NO_KEY'; exit 1 }}; "
-        f"if (Test-Path '{_OSSEC_CONF}') {{ (Get-Content '{_OSSEC_CONF}') "
-        f"-replace '<agent_name>.*</agent_name>', '<agent_name>{new_name}</agent_name>' | "
-        f"Set-Content '{_OSSEC_CONF}' }}; "
-        f"New-Item -ItemType Directory -Path (Split-Path '{_KEY_BACKUP}') -Force "
-        f"| Out-Null; "
-        f"Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force; "
-        f"Start-Service -Name '{_SERVICE_NAME}'; "
-        f"Write-Output 'REENROLL_OK'"
-    )
-    success, output = _run_privileged(script)
-    if success and "REENROLL_OK" in (output or "") \
-            and "REENROLL_NO_KEY" not in (output or ""):
-        logger.info(f"Wazuh re-enrolled under fresh name {new_name}")
-        return (True, f"Re-enrolled as {new_name}")
-    logger.error(f"Wazuh re-enroll failed: {output!r}")
-    return (False, output or "Re-enrollment failed")
+    script = "\n".join([
+        f"Stop-Service -Name '{_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue",
+        f"Remove-Item -Path '{_KEY_BACKUP}' -Force -ErrorAction SilentlyContinue",
+        _enroll_ps(token_file, result_file, new_name, get_enrollment_groups()),
+        "if ($rsEnrolled) {",
+        f"    New-Item -ItemType Directory -Path (Split-Path '{_KEY_BACKUP}') -Force | Out-Null",
+        f"    Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force",
+        f"    Start-Service -Name '{_SERVICE_NAME}'",
+        "}",
+    ])
+    try:
+        success, output = _run_privileged(script)
+    finally:
+        enrollment.remove_token_file(token_file)
+    result = _read_result_file(result_file)
+
+    if result["result"] == enrollment.RESULT_ENROLLED:
+        name = result["name"] or new_name
+        logger.info(f"Wazuh re-enrolled under fresh name {name}")
+        return (True, f"Re-enrolled as {name}")
+    logger.error(f"Wazuh re-enroll failed: result={result} output={output!r}")
+    return (False, result["reason"] or output or "Re-enrollment failed")
 
 
 def remove_agent(wipe_keys: bool = False):
@@ -552,19 +657,22 @@ def remove_agent(wipe_keys: bool = False):
     return success
 
 
-def _build_install_script(sysmon, msi_path, agent_name, agent_group, backup_dir):
+def _build_install_script(sysmon, msi_path, agent_name, agent_group, backup_dir,
+                          token_file, result_file):
     """Assemble ONE elevated PowerShell script for every privileged install step.
 
-    Batching the Sysmon install, the Wazuh MSI, the ossec.conf patch +
-    localfile injection, enrollment, key backup and service start into a single
+    Batching the Sysmon install, the Wazuh MSI, the ossec.conf localfile
+    injection, enrollment, key backup and service start into a single
     elevated invocation means the user approves UAC once instead of ~8 times.
     Each step is wrapped in its own try/catch so a soft failure in one (e.g.
-    Sysmon) can't abort the rest; real success is verified in Python afterwards
-    via is_agent_installed()/get_agent_status().
+    Sysmon) can't abort the rest; the enrollment outcome is written to
+    ``result_file`` and verified in Python afterwards.
 
     msiexec runs under Start-Process -Wait so the package fully installs
-    (creating ossec.conf, agent-auth.exe and the service) before the steps
-    that depend on it run.
+    (creating ossec.conf, wazuh-agent-auth.exe and the service) before the
+    steps that depend on it run.
+
+    ``agent_group`` is the comma-separated enrollment group list.
     """
     def _guard(ps):
         return f"try {{\n{ps}\n}} catch {{ }}"
@@ -572,22 +680,21 @@ def _build_install_script(sysmon, msi_path, agent_name, agent_group, backup_dir)
     # msiexec args as a PowerShell ARRAY so Start-Process quotes each element
     # itself. Passing a single pre-joined string makes Start-Process re-split on
     # spaces, which corrupts an MSI path that contains spaces (e.g. a user named
-    # "Jane Doe"). Property values are space-free (see config.py); the package
-    # path is its own element so its spaces survive.
+    # "Jane Doe"). Property values are space-free; the package path is its own
+    # element so its spaces survive.
+    #
+    # Wazuh 5.0: only name + groups are passed. WAZUH_ENROLLMENT_TOKEN is NOT,
+    # so the MSI installs without enrolling (and the token never appears on a
+    # command line); the enrollment step below enrolls with the token file.
     msi_args = ",".join([
         "'/i'",
         f"'{msi_path}'",
         "'/qn'",
-        f"'WAZUH_MANAGER={WAZUH_MANAGER}'",
-        f"'WAZUH_MANAGER_PORT={WAZUH_MANAGER_PORT}'",
-        f"'WAZUH_PROTOCOL={WAZUH_PROTOCOL}'",
-        f"'WAZUH_REGISTRATION_SERVER={WAZUH_MANAGER}'",
-        f"'WAZUH_REGISTRATION_PORT={WAZUH_REGISTRATION_PORT}'",
         f"'WAZUH_AGENT_NAME={agent_name}'",
         f"'WAZUH_AGENT_GROUP={agent_group}'",
     ])
 
-    parts = ["$ErrorActionPreference = 'Continue'"]
+    parts = ["$ErrorActionPreference = 'Continue'", "$rsEnrolled = $false"]
 
     # Sysmon (optional — folded in only if it downloaded successfully).
     if sysmon:
@@ -598,19 +705,10 @@ def _build_install_script(sysmon, msi_path, agent_name, agent_group, backup_dir)
         f"Start-Process -FilePath 'msiexec.exe' -Wait -ArgumentList @({msi_args})"
     ))
 
-    # Stop the service before enrollment so the final Start-Service loads the
-    # freshly enrolled client.keys (the MSI may register it as auto-start).
+    # Make sure the service is stopped so the final Start-Service loads the
+    # freshly enrolled client.keys.
     parts.append(_guard(
         f"Stop-Service -Name '{_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue"
-    ))
-
-    # Patch manager address + agent name in ossec.conf.
-    parts.append(_guard(
-        f"if (Test-Path '{_OSSEC_CONF}') {{ "
-        f"(Get-Content '{_OSSEC_CONF}') "
-        f"-replace '<address>.*</address>', '<address>{WAZUH_MANAGER}</address>' "
-        f"-replace '<agent_name>.*</agent_name>', '<agent_name>{agent_name}</agent_name>' | "
-        f"Set-Content '{_OSSEC_CONF}' }}"
     ))
 
     # Inject Sysmon + Defender eventchannel monitoring.
@@ -619,23 +717,22 @@ def _build_install_script(sysmon, msi_path, agent_name, agent_group, backup_dir)
         ("Microsoft-Windows-Windows Defender/Operational", _DEFENDER_LOCALFILE_BLOCK),
     ])))
 
-    # Enroll with the manager (writes client.keys).
+    # Enroll with the token (writes client.keys, deletes the token file,
+    # writes the ENROLL_RESULT line).
+    parts.append(_guard(_enroll_ps(token_file, result_file, agent_name, agent_group)))
+
+    # Back up client.keys and start the service — only with a key: an agent
+    # that never enrolled can't connect anyway.
     parts.append(_guard(
-        f"if (Test-Path '{_AGENT_AUTH}') {{ "
-        f"& '{_AGENT_AUTH}' -m '{WAZUH_MANAGER}' "
-        f"-p '{WAZUH_REGISTRATION_PORT}' "
-        f"-A '{agent_name}' -G '{agent_group}' }}"
+        "if ($rsEnrolled) {\n"
+        f"    New-Item -ItemType Directory -Path '{backup_dir}' -Force | Out-Null\n"
+        f"    if (Test-Path '{_CLIENT_KEYS}') {{ Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force }}\n"
+        f"    Start-Service -Name '{_SERVICE_NAME}'\n"
+        "}"
     ))
 
-    # Back up client.keys for future repair/recovery.
-    parts.append(_guard(
-        f"New-Item -ItemType Directory -Path '{backup_dir}' -Force | Out-Null; "
-        f"if (Test-Path '{_CLIENT_KEYS}') {{ Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force }}"
-    ))
-
-    # Start the service (stopped after a fresh MSI install, so it now loads
-    # the freshly enrolled client.keys).
-    parts.append(_guard(f"Start-Service -Name '{_SERVICE_NAME}'"))
+    # Belt and braces: never leave the token behind.
+    parts.append(f"Remove-Item -Path '{token_file}' -Force -ErrorAction SilentlyContinue")
 
     return "\n\n".join(parts)
 
@@ -651,6 +748,13 @@ def full_install(progress_callback=None):
         if progress_callback:
             progress_callback(msg)
 
+    # Without a token the agent can't enroll — fail before downloading or
+    # showing the UAC prompt.
+    if not enrollment.has_enrollment_token():
+        logger.error("[WAZUH] Install aborted: no enrollment token configured")
+        _p("Installation failed: no enrollment token configured")
+        return False
+
     # --- Unprivileged downloads (no prompt) ---
     sysmon = _prepare_sysmon_download(progress_callback)
 
@@ -660,22 +764,44 @@ def full_install(progress_callback=None):
         _p("Download failed")
         return False
 
-    # Agent name/group (server-side group auto-created on enroll).
+    # Agent name + groups ("default" plus the user's group).
     agent_name = get_agent_name()
-    agent_group = get_agent_group()
+    agent_group = get_enrollment_groups()
     backup_dir = os.path.dirname(_KEY_BACKUP)
+
+    token_file = enrollment.write_token_file()
+    if not token_file:
+        _p("Installation failed: no enrollment token configured")
+        return False
+    result_file = _new_result_file()
 
     # --- Single elevated batch: one UAC prompt for the whole install ---
     _p("Installing — please approve the administrator prompt...")
     script = _build_install_script(
-        sysmon, msi_path, agent_name, agent_group, backup_dir)
-    success, output = _run_privileged(script, timeout=600)
-    logger.info(f"[WAZUH] combined install ok={success} output={output!r}")
+        sysmon, msi_path, agent_name, agent_group, backup_dir,
+        token_file, result_file)
+    try:
+        success, output = _run_privileged(script, timeout=600)
+    finally:
+        enrollment.remove_token_file(token_file)
+    result = _read_result_file(result_file)
+    logger.info(f"[WAZUH] combined install ok={success} enrollment={result} output={output!r}")
 
     if not is_agent_installed():
         logger.error(f"Install failed (agent not present): {output}")
         _p(get_text("wazuh.installation_failed"))
         return False
+
+    if result["result"] != enrollment.RESULT_ENROLLED:
+        reason = result["reason"] or "enroll_failed"
+        logger.error(f"[WAZUH] Agent installed but enrollment failed: {reason}")
+        _p(f"Installation failed: {reason}")
+        return False
+    if "," not in result["groups"]:
+        logger.warning(
+            f"[WAZUH] Enrolled into {result['groups']!r} only — the user's "
+            "group does not exist on the manager yet"
+        )
 
     # --- Unprivileged verify (no prompt) ---
     # Start-Service can return while the service is still START_PENDING, so
