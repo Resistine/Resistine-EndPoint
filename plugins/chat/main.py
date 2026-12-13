@@ -91,27 +91,11 @@ _ARRIVE_MS = 200
 def _tls_verify() -> str | bool:
     """httpx ``verify`` value for the HTTPS chat endpoint.
 
-    The dashboard serves a leaf-only certificate (no intermediate) signed
-    by the internal Resistine root CA, so the default certifi store cannot
-    validate it. Resolution order: RESISTINE_CA_BUNDLE env var, a
-    ``certs/resistine-rootCA.pem`` override in the config dir, then the
-    root CA bundled with the app. If all are missing (shouldn't happen --
-    the bundled cert ships in resources/), fall back to standard
-    verification rather than disabling it.
+    The dashboard's certificate is signed by the internal Resistine root CA;
+    see utils.tls.resistine_ca_verify for the resolution order.
     """
-    ca = os.environ.get("RESISTINE_CA_BUNDLE")
-    if ca and os.path.isfile(ca):
-        return ca
-    ca = os.path.join(
-        settings.get_config_dir(), "certs", "resistine-rootCA.pem")
-    if os.path.isfile(ca):
-        return ca
-    from utils.functions import get_resource_path
-    ca = get_resource_path(
-        os.path.join("resources", "certs", "resistine-rootCA.pem"))
-    if os.path.isfile(ca):
-        return ca
-    return True
+    from utils.tls import resistine_ca_verify
+    return resistine_ca_verify()
 
 RESISTINE_BLUE = "#0D5394"
 _ACCENT_HOVER = "#1565B0"

@@ -517,11 +517,6 @@ class TestAgentStatusEdgeCases:
 # ===========================================================================
 @pytest.mark.unit
 class TestWazuh5Enrollment:
-    def test_enrollment_groups_default_plus_user(self, isolated_settings, monkeypatch):
-        from plugins.wazuh.agent import wazuh_functions_windows as wf
-        monkeypatch.setattr(wf, "get_agent_group", lambda: "user.example.com")
-        assert wf.get_enrollment_groups() == "default,user.example.com"
-
     def test_install_script_passes_no_manager_or_token_to_msi(self):
         from plugins.wazuh.agent import wazuh_functions_windows as wf
         script = wf._build_install_script(
@@ -566,32 +561,67 @@ class TestWazuh5Enrollment:
         with pytest.raises(ValueError):
             wf._enroll_ps("t", "r", name, groups)
 
-    def test_full_install_aborts_without_token(self):
+    def test_enroll_ps_stops_on_duplicate_without_renaming(self):
         from plugins.wazuh.agent import wazuh_functions_windows as wf
-        with patch.object(wf.enrollment, "has_enrollment_token", return_value=False), \
-             patch.object(wf, "download_package") as download, \
+        ps = wf._enroll_ps("t", "r", "HOST-1", "default")
+        assert "$rsReason = 'duplicate_name'; break" in ps
+        assert "ToUnixTimeSeconds" not in ps
+
+    def test_full_install_request_failure_before_uac(self):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        from plugins.wazuh.agent.api_enrollment import EnrollmentError
+        messages = []
+        with patch.object(wf, "_prepare_sysmon_download", return_value=None), \
+             patch.object(wf, "download_package", return_value="w.msi"), \
+             patch.object(wf.api_enrollment, "begin",
+                          side_effect=EnrollmentError("wazuh_api_unreachable")), \
              patch.object(wf, "_run_privileged") as run:
-            assert wf.full_install() is False
-        download.assert_not_called()
+            assert wf.full_install(messages.append) is False
         run.assert_not_called()
+        assert any("wazuh_api_unreachable" in m for m in messages)
 
     def test_full_install_reports_enrollment_failure(self, tmp_path):
         from plugins.wazuh.agent import wazuh_functions_windows as wf
+        from plugins.wazuh.agent.api_enrollment import Grant
         result_file = tmp_path / "r.result"
         result_file.write_text("ENROLL_RESULT=failed REASON=token_rejected NAME=H GROUPS=default\n")
         token_file = tmp_path / "t.token"
         token_file.write_text("tok")
+        grant = Grant(request_id="r1", agent_name="HOST-abc", groups=["default", "u.x"], token="tok")
         messages = []
-        with patch.object(wf.enrollment, "has_enrollment_token", return_value=True), \
+        with patch.object(wf.api_enrollment, "begin", return_value=grant), \
+             patch.object(wf.api_enrollment, "finish") as finish, \
              patch.object(wf.enrollment, "write_token_file", return_value=str(token_file)), \
              patch.object(wf, "_new_result_file", return_value=str(result_file)), \
              patch.object(wf, "_prepare_sysmon_download", return_value=None), \
              patch.object(wf, "download_package", return_value="w.msi"), \
-             patch.object(wf, "get_agent_name", return_value="HOST"), \
-             patch.object(wf, "get_agent_group", return_value="default"), \
-             patch.object(wf, "_run_privileged", return_value=(True, "SUCCESS")), \
+             patch.object(wf, "_run_privileged", return_value=(True, "SUCCESS")) as run, \
              patch.object(wf, "is_agent_installed", return_value=True):
             assert wf.full_install(messages.append) is False
         assert any("token_rejected" in m for m in messages)
         assert not token_file.exists()
         assert not result_file.exists()
+        assert finish.call_args.args[1:] == (False, "token_rejected")
+        script = run.call_args.args[0]
+        assert "'WAZUH_AGENT_NAME=HOST-abc'" in script
+        assert "'WAZUH_AGENT_GROUP=default,u.x'" in script
+
+    def test_full_install_success_confirms_ok(self, tmp_path):
+        from plugins.wazuh.agent import wazuh_functions_windows as wf
+        from plugins.wazuh.agent.api_enrollment import Grant
+        result_file = tmp_path / "r.result"
+        result_file.write_text("ENROLL_RESULT=enrolled NAME=HOST-abc GROUPS=default,u.x\n")
+        grant = Grant(request_id="r1", agent_name="HOST-abc", groups=["default", "u.x"], token="tok")
+        with patch.object(wf.api_enrollment, "begin", return_value=grant), \
+             patch.object(wf.api_enrollment, "finish") as finish, \
+             patch.object(wf.enrollment, "write_token_file", return_value=str(tmp_path / "t")), \
+             patch.object(wf, "_new_result_file", return_value=str(result_file)), \
+             patch.object(wf, "_prepare_sysmon_download", return_value=None), \
+             patch.object(wf, "download_package", return_value="w.msi"), \
+             patch.object(wf, "_run_privileged", return_value=(True, "SUCCESS")), \
+             patch.object(wf, "is_agent_installed", return_value=True), \
+             patch.object(wf, "get_agent_status", return_value="Running"), \
+             patch.object(wf.settings, "set") as set_:
+            assert wf.full_install() is True
+        assert finish.call_args.args[1] is True
+        set_.assert_any_call("wazuh", "agent_name", "HOST-abc")

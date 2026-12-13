@@ -192,14 +192,11 @@ while [ "$attempt" -lt "$MAX_ENROLL_ATTEMPTS" ]; do
         break
     fi
 
-    # Duplicate name (manager error 9008): retry under a suffixed name. The
-    # base name stays intact so the dashboard still groups records by device.
+    # Duplicate name (manager error 9008): the name comes from wazuh-api and
+    # must be used as-is, so stop instead of renaming.
     if grep -qE "9008|[Dd]uplicate.*name" "$AGENT_AUTH_LOG"; then
         ENROLLMENT_ERROR="duplicate_name"
-        SUFFIX="$(date +%s | tail -c 7)-$attempt"
-        EFFECTIVE_AGENT_NAME="${AGENT_NAME}-${SUFFIX}"
-        set_enrollment_conf
-        continue
+        break
     fi
 
     case "$AUTH_RC" in

@@ -268,6 +268,7 @@ class Plugin(BasePlugin):
         from utils import settings as app_settings
         app_settings.set("auth", "email", self.email)
         self._save_vpn_config(result)
+        self._save_access_token(result)
         app_settings.set("auth", "logged_in", True)
 
         # Start Wazuh download + ClamAV DB pre-seed while public internet is
@@ -299,6 +300,22 @@ class Plugin(BasePlugin):
             self._transition_to_setup_wizard()
         else:
             self.app.create_dashboard()
+
+    def _save_access_token(self, result):
+        """Keep the /verify-otp access token (field ``token``) encrypted.
+
+        wazuh-api needs it later, in the setup wizard's Endpoint step, to hand
+        out the agent enrollment token. Stored in the ``auth`` namespace so
+        logout clears it. Never logged.
+        """
+        from plugins.wazuh.agent.api_enrollment import save_access_token
+        token = (result or {}).get("token")
+        if not token:
+            logger.warning("[LOGIN] /verify-otp returned no access token; "
+                           "endpoint enrollment will ask to sign in again")
+            return
+        if not save_access_token(token):
+            logger.warning("[LOGIN] Could not store the access token")
 
     def _save_vpn_config(self, result):
         keys = ("vpn_config", "data", "vpn_configuration", "wireguard_config")

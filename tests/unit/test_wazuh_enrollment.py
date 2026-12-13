@@ -2,12 +2,11 @@
 Unit tests for plugins/wazuh/agent/enrollment.py (Wazuh 5.0 token enrollment).
 
 Covers:
-- token source priority (settings secret > env var > file) and the 0600 temp file
-- enrollment group list ("default" + the user's group)
+- the local token file (only token source) and the 0600 temp copy
 - ENROLL_RESULT parsing
 - the POSIX enrollment script, executed with a fake wazuh-agent-auth:
-  success, duplicate-name rename, group fallback, rejected token, transient
-  retry, token-file cleanup
+  success, duplicate name (no rename), group fallback, rejected token,
+  transient retry, token-file cleanup
 """
 import os
 import shutil
@@ -22,47 +21,38 @@ from plugins.wazuh.agent import enrollment
 
 
 # ---------------------------------------------------------------------------
-# Token storage
+# Token file (the only token source — written from the wazuh-api answer)
 # ---------------------------------------------------------------------------
+@pytest.fixture
+def config_dir(tmp_path):
+    with patch.object(enrollment.settings, "get_config_dir", return_value=str(tmp_path)):
+        yield tmp_path
+
+
 @pytest.mark.unit
-class TestGetEnrollmentToken:
-    def test_settings_secret_wins(self, tmp_path, monkeypatch):
-        monkeypatch.setenv(enrollment.TOKEN_ENV_VAR, "from-env")
-        (tmp_path / enrollment.TOKEN_FILE_NAME).write_text("from-file")
-        with patch.object(enrollment.settings, "get_secret", return_value="from-settings"), \
-             patch.object(enrollment.settings, "get_config_dir", return_value=str(tmp_path)):
-            assert enrollment.get_enrollment_token() == "from-settings"
+class TestLocalTokenFile:
+    def test_round_trip(self, config_dir):
+        path = enrollment.write_local_token_file("tok-123")
+        assert path == str(config_dir / enrollment.TOKEN_FILE_NAME)
+        assert enrollment.get_enrollment_token() == "tok-123"
+        if not sys.platform.startswith("win"):
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        enrollment.remove_local_token_file()
+        assert enrollment.get_enrollment_token() is None
 
-    def test_env_var_when_no_setting(self, tmp_path, monkeypatch):
-        monkeypatch.setenv(enrollment.TOKEN_ENV_VAR, "  from-env \n")
-        (tmp_path / enrollment.TOKEN_FILE_NAME).write_text("from-file")
-        with patch.object(enrollment.settings, "get_secret", return_value=None), \
-             patch.object(enrollment.settings, "get_config_dir", return_value=str(tmp_path)):
-            assert enrollment.get_enrollment_token() == "from-env"
+    def test_none_when_missing(self, config_dir):
+        assert enrollment.get_enrollment_token() is None
 
-    def test_file_when_no_setting_or_env(self, tmp_path, monkeypatch):
-        monkeypatch.delenv(enrollment.TOKEN_ENV_VAR, raising=False)
-        (tmp_path / enrollment.TOKEN_FILE_NAME).write_text("from-file\n")
-        with patch.object(enrollment.settings, "get_secret", return_value=None), \
-             patch.object(enrollment.settings, "get_config_dir", return_value=str(tmp_path)):
-            assert enrollment.get_enrollment_token() == "from-file"
+    def test_no_env_var_fallback(self, config_dir, monkeypatch):
+        # Contract: no manual / hard-coded token sources.
+        monkeypatch.setenv("RESISTINE_WAZUH_ENROLLMENT_TOKEN", "from-env")
+        assert enrollment.get_enrollment_token() is None
 
-    def test_none_when_unset(self, tmp_path, monkeypatch):
-        monkeypatch.delenv(enrollment.TOKEN_ENV_VAR, raising=False)
-        with patch.object(enrollment.settings, "get_secret", return_value=None), \
-             patch.object(enrollment.settings, "get_config_dir", return_value=str(tmp_path)):
-            assert enrollment.get_enrollment_token() is None
-            assert enrollment.has_enrollment_token() is False
-
-    def test_save_stores_encrypted_secret(self):
-        with patch.object(enrollment.settings, "set_secret", return_value=True) as set_secret:
-            assert enrollment.save_enrollment_token("  tok  ") is True
-        set_secret.assert_called_once_with("wazuh", "enrollment_token", "tok")
-
-    def test_save_rejects_empty(self):
-        with patch.object(enrollment.settings, "set_secret") as set_secret:
-            assert enrollment.save_enrollment_token("   ") is False
-        set_secret.assert_not_called()
+    def test_creates_config_dir(self, tmp_path):
+        target = tmp_path / "new" / "Resistine"
+        with patch.object(enrollment.settings, "get_config_dir", return_value=str(target)):
+            assert enrollment.write_local_token_file("t")
+            assert (target / enrollment.TOKEN_FILE_NAME).exists()
 
 
 @pytest.mark.unit
@@ -79,30 +69,21 @@ class TestTokenFile:
             enrollment.remove_token_file(path)
         assert not os.path.exists(path)
 
-    def test_none_without_token(self):
-        with patch.object(enrollment, "get_enrollment_token", return_value=None):
-            assert enrollment.write_token_file() is None
+    def test_reads_local_file_by_default(self, config_dir):
+        enrollment.write_local_token_file("from-file")
+        path = enrollment.write_token_file()
+        try:
+            with open(path) as f:
+                assert f.read().strip() == "from-file"
+        finally:
+            enrollment.remove_token_file(path)
+
+    def test_none_without_token(self, config_dir):
+        assert enrollment.write_token_file() is None
 
     def test_remove_tolerates_missing(self, tmp_path):
         enrollment.remove_token_file(str(tmp_path / "nope"))
         enrollment.remove_token_file(None)
-
-
-# ---------------------------------------------------------------------------
-# Groups + result parsing
-# ---------------------------------------------------------------------------
-@pytest.mark.unit
-class TestBuildEnrollmentGroups:
-    def test_default_plus_user_group(self):
-        assert enrollment.build_enrollment_groups("user.example.com") == "default,user.example.com"
-
-    @pytest.mark.parametrize("user_group", [None, "", "default"])
-    def test_default_only(self, user_group):
-        assert enrollment.build_enrollment_groups(user_group) == "default"
-
-    @pytest.mark.parametrize("user_group", ["a b", "x;rm", "a,b", "$(id)"])
-    def test_unsafe_user_group_is_dropped(self, user_group):
-        assert enrollment.build_enrollment_groups(user_group) == "default"
 
 
 @pytest.mark.unit
@@ -231,15 +212,15 @@ class TestPosixEnrollScript:
         assert parsed["reason"] == "enrollment_refused"
         assert len(_calls(posix_env)) == 1
 
-    def test_duplicate_name_renames(self, posix_env):
-        _fake_auth(posix_env,
-                   'if [ "$name" = "host-AB12" ]; then echo "ERROR 9008: Duplicate agent name"; exit 4; fi\n'
-                   + _OK)
+    def test_duplicate_name_fails_without_renaming(self, posix_env):
+        # The name comes from wazuh-api and must be used as-is.
+        _fake_auth(posix_env, 'echo "ERROR 9008: Duplicate agent name"\nexit 4\n')
         _, parsed = _run_enroll(posix_env)
-        assert parsed["result"] == "enrolled"
-        assert parsed["name"].startswith("host-AB12-")
-        assert parsed["groups"] == "default,user.example.com"
-        assert f"<agent_name>{parsed['name']}</agent_name>" in posix_env["conf"].read_text()
+        assert parsed["result"] == "failed"
+        assert parsed["reason"] == "duplicate_name"
+        assert parsed["name"] == "host-AB12"
+        assert len(_calls(posix_env)) == 1
+        assert "<agent_name>host-AB12</agent_name>" in posix_env["conf"].read_text()
 
     def test_token_rejected_fails_fast(self, posix_env):
         _fake_auth(posix_env, "echo rejected\nexit 2\n")

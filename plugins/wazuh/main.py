@@ -588,14 +588,24 @@ class Plugin(BasePlugin):
                 "manager_unreachable": (
                     "Couldn't reach the SIEM manager. Connect the VPN and retry."
                 ),
-                "no_enrollment_token": get_text(
-                    "login.setup_steps.reason_no_enrollment_token"),
                 "token_rejected": get_text(
                     "login.setup_steps.reason_token_rejected"),
                 "enrollment_refused": get_text(
                     "login.setup_steps.reason_enrollment_refused"),
                 "ca_not_established": get_text(
                     "login.setup_steps.reason_ca_not_established"),
+                "not_signed_in": get_text("login.setup_steps.reason_auth_expired"),
+                "auth_expired": get_text("login.setup_steps.reason_auth_expired"),
+                "enrollment_unavailable": get_text(
+                    "login.setup_steps.reason_enrollment_unavailable"),
+                "enrollment_invalid": get_text(
+                    "login.setup_steps.reason_enrollment_invalid"),
+                "rate_limited": get_text("login.setup_steps.reason_rate_limited"),
+                "server_unavailable": get_text(
+                    "login.setup_steps.reason_server_unavailable"),
+                "wazuh_api_unreachable": get_text(
+                    "login.setup_steps.reason_wazuh_api_unreachable"),
+                "bad_response": get_text("login.setup_steps.reason_bad_response"),
                 "enroll_failed": (
                     get_text("wazuh.enrollment_with_the_siem_manager")
                 ),

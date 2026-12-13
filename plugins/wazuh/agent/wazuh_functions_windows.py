@@ -29,7 +29,8 @@ from plugins.wazuh.config import (
     WINDOWS_SYSMON_ZIP_URL,
     WINDOWS_SYSMON_CONFIG_URL,
 )
-from plugins.wazuh.agent import enrollment
+from plugins.wazuh.agent import api_enrollment, enrollment
+from plugins.wazuh.agent.api_enrollment import EnrollmentError
 from utils.i18n import get_text
 
 _OSSEC_CONF = os.path.join(WINDOWS_WAZUH_DIR, "ossec.conf")
@@ -76,7 +77,14 @@ def _get_machine_guid():
 
 
 def get_agent_name():
-    """Return a stable, unique agent name: hostname + last 12 chars of MachineGuid."""
+    """Return the agent's name.
+
+    Once enrolled, the name wazuh-api assigned (stored at enrollment);
+    before that, a stable local name: hostname + last 12 chars of MachineGuid.
+    """
+    enrolled = settings.get("wazuh", "agent_name", "")
+    if enrolled:
+        return enrolled
     hostname = socket.gethostname()
     guid = _get_machine_guid()
     if guid:
@@ -108,11 +116,6 @@ def get_agent_group():
         if sanitized:
             return sanitized
     return "default"
-
-
-def get_enrollment_groups():
-    """Groups to enroll into: 'default' plus the user's group."""
-    return enrollment.build_enrollment_groups(get_agent_group())
 
 
 def needs_reenrollment():
@@ -458,8 +461,7 @@ $rsConf = '__CONF__'
 $rsAuth = '__AUTH__'
 $rsToken = '__TOKEN__'
 $rsResult = '__RESULT__'
-$rsBase = '__NAME__'
-$rsName = $rsBase
+$rsName = '__NAME__'
 $rsGroups = '__GROUPS__'
 $rsEnrolled = $false
 $rsReason = 'enroll_failed'
@@ -490,12 +492,8 @@ if (-not (Test-Path $rsAuth)) {
         $rsOut = (& $rsAuth __FORCE__--token-file $rsToken 2>&1 | Out-String)
         $rsRc = $LASTEXITCODE
         if ($rsRc -eq 0) { $rsEnrolled = $true; break }
-        if ($rsOut -match '9008|duplicate.*name') {
-            $rsReason = 'duplicate_name'
-            $rsName = "$rsBase-" + ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() % 1000000) + "-$i"
-            Set-RsConf
-            continue
-        }
+        # The name comes from wazuh-api and must be used as-is: no renaming.
+        if ($rsOut -match '9008|duplicate.*name') { $rsReason = 'duplicate_name'; break }
         if ($rsRc -eq 2) { $rsReason = 'token_rejected'; break }
         if ($rsRc -eq 4) {
             if ($rsGroups -ne '__DEFAULT__') { $rsGroups = '__DEFAULT__'; Set-RsConf; continue }
@@ -523,9 +521,10 @@ def _enroll_ps(token_file, result_file, agent_name, groups, force=False):
     """PowerShell that enrolls the agent with wazuh-agent-auth --token-file.
 
     Mirrors enrollment.build_posix_enroll_script: pins <agent_name>/<groups>
-    in ossec.conf, retries on duplicate name / transient errors, falls back to
-    the default group when the manager refuses the user's group, deletes the
-    token file, and writes one ENROLL_RESULT line to ``result_file`` (the
+    in ossec.conf, retries transient errors, falls back to the default group
+    when the manager refuses the group list, stops on a duplicate name (the
+    name comes from wazuh-api and is never changed), deletes the token file,
+    and writes one ENROLL_RESULT line to ``result_file`` (the
     elevated process's stdout is not captured, so the result goes to a file).
     Sets $rsEnrolled for the steps that follow in the same script.
     """
@@ -577,47 +576,54 @@ def _read_result_file(path):
 
 
 def reenroll_agent():
-    """Force a fresh manager registration to recover a dead/invalid key.
+    """Enroll the installed agent again with a fresh wazuh-api grant.
 
     Used when the agent is Running but never reaches ``connected`` (e.g. the
     old agent was deleted server-side after a reinstall, invalidating the
-    reused key). Wipes the local key + backup, enrolls under a fresh unique
-    name so the manager creates a brand-new record, then restarts the service.
-    Returns (ok, msg).
+    reused key). Requests a new grant, wipes the local key + backup, enrolls
+    under the returned agent_name with --force-enroll, restarts the service
+    and confirms the result. Returns (ok, msg).
     """
     if not is_agent_installed():
         return (False, "Wazuh agent is not installed")
 
-    token_file = enrollment.write_token_file()
-    if not token_file:
-        return (False, "No enrollment token configured")
-
-    base = get_agent_name()
-    new_name = f"{base}-{str(int(time.time()))[-6:]}"
-    result_file = _new_result_file()
-
-    script = "\n".join([
-        f"Stop-Service -Name '{_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue",
-        f"Remove-Item -Path '{_KEY_BACKUP}' -Force -ErrorAction SilentlyContinue",
-        _enroll_ps(token_file, result_file, new_name, get_enrollment_groups()),
-        "if ($rsEnrolled) {",
-        f"    New-Item -ItemType Directory -Path (Split-Path '{_KEY_BACKUP}') -Force | Out-Null",
-        f"    Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force",
-        f"    Start-Service -Name '{_SERVICE_NAME}'",
-        "}",
-    ])
     try:
+        grant = api_enrollment.begin()
+    except EnrollmentError as e:
+        return (False, e.reason)
+
+    ok, reason = False, ""
+    token_file = enrollment.write_token_file()
+    result_file = _new_result_file()
+    try:
+        if not token_file:
+            reason = "token_file_failed"
+            return (False, reason)
+        script = "\n".join([
+            f"Stop-Service -Name '{_SERVICE_NAME}' -Force -ErrorAction SilentlyContinue",
+            f"Remove-Item -Path '{_KEY_BACKUP}' -Force -ErrorAction SilentlyContinue",
+            _enroll_ps(token_file, result_file, grant.agent_name, grant.groups_csv,
+                       force=True),
+            "if ($rsEnrolled) {",
+            f"    New-Item -ItemType Directory -Path (Split-Path '{_KEY_BACKUP}') -Force | Out-Null",
+            f"    Copy-Item '{_CLIENT_KEYS}' '{_KEY_BACKUP}' -Force",
+            f"    Start-Service -Name '{_SERVICE_NAME}'",
+            "}",
+        ])
         success, output = _run_privileged(script)
+        result = _read_result_file(result_file)
+        if result["result"] == enrollment.RESULT_ENROLLED:
+            settings.set("wazuh", "agent_name", grant.agent_name)
+            logger.info(f"Wazuh re-enrolled as {grant.agent_name}")
+            ok = True
+            return (True, f"Re-enrolled as {grant.agent_name}")
+        reason = result["reason"] or "enroll_failed"
+        logger.error(f"Wazuh re-enroll failed: result={result} output={output!r}")
+        return (False, reason)
     finally:
         enrollment.remove_token_file(token_file)
-    result = _read_result_file(result_file)
-
-    if result["result"] == enrollment.RESULT_ENROLLED:
-        name = result["name"] or new_name
-        logger.info(f"Wazuh re-enrolled under fresh name {name}")
-        return (True, f"Re-enrolled as {name}")
-    logger.error(f"Wazuh re-enroll failed: result={result} output={output!r}")
-    return (False, result["reason"] or output or "Re-enrollment failed")
+        enrollment.remove_token_file(result_file)
+        api_enrollment.finish(grant, ok, reason)
 
 
 def remove_agent(wipe_keys: bool = False):
@@ -748,13 +754,6 @@ def full_install(progress_callback=None):
         if progress_callback:
             progress_callback(msg)
 
-    # Without a token the agent can't enroll — fail before downloading or
-    # showing the UAC prompt.
-    if not enrollment.has_enrollment_token():
-        logger.error("[WAZUH] Install aborted: no enrollment token configured")
-        _p("Installation failed: no enrollment token configured")
-        return False
-
     # --- Unprivileged downloads (no prompt) ---
     sysmon = _prepare_sysmon_download(progress_callback)
 
@@ -764,63 +763,75 @@ def full_install(progress_callback=None):
         _p("Download failed")
         return False
 
-    # Agent name + groups ("default" plus the user's group).
-    agent_name = get_agent_name()
-    agent_group = get_enrollment_groups()
-    backup_dir = os.path.dirname(_KEY_BACKUP)
-
-    token_file = enrollment.write_token_file()
-    if not token_file:
-        _p("Installation failed: no enrollment token configured")
-        return False
-    result_file = _new_result_file()
-
-    # --- Single elevated batch: one UAC prompt for the whole install ---
-    _p("Installing — please approve the administrator prompt...")
-    script = _build_install_script(
-        sysmon, msi_path, agent_name, agent_group, backup_dir,
-        token_file, result_file)
+    # One wazuh-api request per install attempt — made after the download so
+    # a failed download doesn't use one up. Returns the token (written to the
+    # local token file), the agent name and the groups to enroll with.
+    _p("Requesting enrollment from the Resistine server...")
     try:
+        grant = api_enrollment.begin()
+    except EnrollmentError as e:
+        logger.error(f"[WAZUH] Install aborted: enrollment request failed ({e.reason})")
+        _p(f"Installation failed: {e.reason}")
+        return False
+
+    backup_dir = os.path.dirname(_KEY_BACKUP)
+    ok, reason = False, ""
+    token_file = enrollment.write_token_file()
+    result_file = _new_result_file()
+    try:
+        if not token_file:
+            reason = "token_file_failed"
+            _p(f"Installation failed: {reason}")
+            return False
+
+        # --- Single elevated batch: one UAC prompt for the whole install ---
+        _p("Installing — please approve the administrator prompt...")
+        script = _build_install_script(
+            sysmon, msi_path, grant.agent_name, grant.groups_csv, backup_dir,
+            token_file, result_file)
         success, output = _run_privileged(script, timeout=600)
+        result = _read_result_file(result_file)
+        logger.info(f"[WAZUH] combined install ok={success} enrollment={result} "
+                    f"output={output!r}")
+
+        if not is_agent_installed():
+            reason = "install_failed"
+            logger.error(f"Install failed (agent not present): {output}")
+            _p(get_text("wazuh.installation_failed"))
+            return False
+
+        if result["result"] != enrollment.RESULT_ENROLLED:
+            reason = result["reason"] or "enroll_failed"
+            logger.error(f"[WAZUH] Agent installed but enrollment failed: {reason}")
+            _p(f"Installation failed: {reason}")
+            return False
+
+        # --- Unprivileged verify (no prompt) ---
+        # Start-Service can return while the service is still START_PENDING,
+        # so poll briefly until it actually reports Running.
+        _p("Starting Wazuh agent...")
+        for _ in range(15):
+            if get_agent_status() == "Running":
+                break
+            time.sleep(1)
+
+        if get_agent_status() == "Running":
+            logger.info("Wazuh agent installed and running")
+        else:
+            logger.warning(get_text("wazuh.agent.wazuh_functions_windows.agent_installed_but_not_yet"))
+
+        settings.set("wazuh", "enrolled_email", settings.get("auth", "email", ""))
+        settings.set("wazuh", "agent_name", grant.agent_name)
+        ok = True
+        _p("Confirming with the Resistine server...")
     finally:
         enrollment.remove_token_file(token_file)
-    result = _read_result_file(result_file)
-    logger.info(f"[WAZUH] combined install ok={success} enrollment={result} output={output!r}")
+        enrollment.remove_token_file(result_file)
+        # Always report the result; on "ok" this waits (up to ~60 s) until the
+        # manager sees the agent and has fixed its groups if needed.
+        api_enrollment.finish(grant, ok, reason)
 
-    if not is_agent_installed():
-        logger.error(f"Install failed (agent not present): {output}")
-        _p(get_text("wazuh.installation_failed"))
-        return False
-
-    if result["result"] != enrollment.RESULT_ENROLLED:
-        reason = result["reason"] or "enroll_failed"
-        logger.error(f"[WAZUH] Agent installed but enrollment failed: {reason}")
-        _p(f"Installation failed: {reason}")
-        return False
-    if "," not in result["groups"]:
-        logger.warning(
-            f"[WAZUH] Enrolled into {result['groups']!r} only — the user's "
-            "group does not exist on the manager yet"
-        )
-
-    # --- Unprivileged verify (no prompt) ---
-    # Start-Service can return while the service is still START_PENDING, so
-    # poll briefly until it actually reports Running before declaring success.
-    _p("Starting Wazuh agent...")
-    for _ in range(15):
-        if get_agent_status() == "Running":
-            break
-        time.sleep(1)
-
-    if get_agent_status() == "Running":
-        logger.info("Wazuh agent installed and running")
-        _p("Wazuh agent installed and running")
-    else:
-        logger.warning(get_text("wazuh.agent.wazuh_functions_windows.agent_installed_but_not_yet"))
-        _p("Wazuh agent installed (may need manual start)")
-
-    # Record enrollment email
-    settings.set("wazuh", "enrolled_email", settings.get("auth", "email", ""))
-
+    _p("Wazuh agent installed and running" if get_agent_status() == "Running"
+       else "Wazuh agent installed (may need manual start)")
     logger.info("Wazuh full install completed successfully")
     return True

@@ -6,29 +6,28 @@ Wazuh 5.0 agents enroll with an *enrollment token* created on the manager
 token carries the manager address, the enrollment credential and the CA pin,
 and the agent enrolls and talks to the manager over HTTPS on 1517/TCP.
 
+The token, the agent name and the groups come from wazuh-api
+(api_enrollment.py, installer-enrollment-contract.md): it is written to
+<config dir>/wazuh_enrollment_token, and that file is the only token source.
+There is no manual or hard-coded fallback.
+
 Install flow used on every platform:
 
   1. Install the agent package WITHOUT the token, passing only
-     WAZUH_AGENT_NAME and WAZUH_AGENT_GROUP. The package writes them into
+     WAZUH_AGENT_NAME and WAZUH_AGENT_GROUP (exactly the agent_name and
+     groups wazuh-api returned). The package writes them into
      ``<agent><enrollment>`` in ossec.conf and does not start the agent.
-  2. Write the token to a private temp file and run
+  2. Copy the token to a private temp file and run
      ``wazuh-agent-auth --token-file <file>`` explicitly, so we get an exit
-     code and can react to it (duplicate name, missing group, ...).
-  3. Delete the token file, back up client.keys, start the agent.
+     code and can react to it.
+  3. Delete the token files, back up client.keys, start the agent.
 
 The token is never put on a command line, in an env file or in a log.
 
-Groups: agents enroll into ``default`` plus the user's own group. Enrollment
-is refused when a listed group does not exist on the manager, so on a refusal
-we fall back to ``default`` alone — the agent is always enrolled and sending
-data, and moving it into the user's group is left to the server side.
-
-Token source (in priority order):
-  1. Encrypted app setting  wazuh.enrollment_token  (save_enrollment_token)
-  2. Environment variable   RESISTINE_WAZUH_ENROLLMENT_TOKEN
-  3. File                   <config dir>/wazuh_enrollment_token
-A backend-issued per-user token can later be plugged in at the top of
-get_enrollment_token() without touching the platform installers.
+Groups: wazuh-api creates the customer's group before it issues the token.
+If the manager still refuses the group list, we fall back to ``default``
+alone so the agent is enrolled; the confirm call then lets the server put it
+into the right groups.
 
 Author: Resistine Team
 Copyright (c) Resistine 2025
@@ -45,10 +44,7 @@ from utils.logger import logger
 
 from plugins.wazuh.config import WAZUH_DEFAULT_GROUP
 
-TOKEN_ENV_VAR = "RESISTINE_WAZUH_ENROLLMENT_TOKEN"
 TOKEN_FILE_NAME = "wazuh_enrollment_token"
-_SETTINGS_NS = "wazuh"
-_SETTINGS_KEY = "enrollment_token"
 
 # Wazuh agent names and group names: alphanumerics, dot, dash, underscore.
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -57,8 +53,8 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RESULT_ENROLLED = "enrolled"
 RESULT_FAILED = "failed"
 
-# Max wazuh-agent-auth attempts: room for one group fallback, one duplicate-
-# name rename and a transient-network retry.
+# Max wazuh-agent-auth attempts: room for one group fallback and transient
+# network retries.
 MAX_ENROLL_ATTEMPTS = 4
 
 
@@ -71,51 +67,63 @@ def _token_file_path() -> str:
     return os.path.join(settings.get_config_dir(), TOKEN_FILE_NAME)
 
 
+def _write_private(path: str, token: str) -> None:
+    """Write ``token`` to ``path`` readable by the current user only.
+
+    POSIX: created with mode 0600. Windows: chmod only toggles read-only, so
+    the protection is the per-user folder (%APPDATA% / %TEMP%) itself.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+
+
 def get_enrollment_token() -> Optional[str]:
-    """Return the enrollment token for this deployment, or None if unset."""
-    token = settings.get_secret(_SETTINGS_NS, _SETTINGS_KEY)
-    if not token:
-        token = os.environ.get(TOKEN_ENV_VAR, "")
-    if not token:
-        try:
-            with open(_token_file_path(), encoding="utf-8") as f:
-                token = f.read()
-        except OSError:
-            token = ""
-    token = (token or "").strip()
+    """Return the token from <config dir>/wazuh_enrollment_token, or None."""
+    try:
+        with open(_token_file_path(), encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        return None
     return token or None
 
 
-def has_enrollment_token() -> bool:
-    return get_enrollment_token() is not None
+def write_local_token_file(token: str) -> Optional[str]:
+    """Write the wazuh-api token to <config dir>/wazuh_enrollment_token."""
+    path = _token_file_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _write_private(path, token)
+        return path
+    except OSError as e:
+        logger.error(f"[WAZUH] Could not write the enrollment token file: {e}")
+        remove_token_file(path)
+        return None
 
 
-def save_enrollment_token(token: str) -> bool:
-    """Store the token encrypted in the app settings."""
-    token = (token or "").strip()
-    if not token:
-        return False
-    return settings.set_secret(_SETTINGS_NS, _SETTINGS_KEY, token)
+def remove_local_token_file() -> None:
+    remove_token_file(_token_file_path())
 
 
 def write_token_file(token: Optional[str] = None) -> Optional[str]:
-    """Write the token to a private (0600) temp file and return its path.
+    """Copy the token to a private temp file for the privileged step.
 
     The privileged enrollment step reads and deletes it; callers should also
     call remove_token_file() afterwards in case that step never ran.
     """
     token = token or get_enrollment_token()
     if not token:
-        logger.error("[WAZUH] No enrollment token configured")
+        logger.error("[WAZUH] No enrollment token available")
         return None
+    # mkstemp creates the file with mode 0600 on POSIX; on Windows it sits in
+    # the user's own %TEMP%.
     fd, path = tempfile.mkstemp(prefix="resistine-wazuh-", suffix=".token")
     try:
-        os.chmod(path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(token + "\n")
         return path
     except OSError as e:
-        logger.error(f"[WAZUH] Could not write enrollment token file: {e}")
+        logger.error(f"[WAZUH] Could not write the enrollment token temp file: {e}")
         remove_token_file(path)
         return None
 
@@ -130,24 +138,12 @@ def remove_token_file(path: Optional[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Groups
+# Names
 # ---------------------------------------------------------------------------
 
 
 def is_safe_name(value: str) -> bool:
     return bool(value) and bool(_SAFE_NAME_RE.match(value))
-
-
-def build_enrollment_groups(user_group: Optional[str]) -> str:
-    """Return the comma-separated group list for enrollment.
-
-    Always starts with the default group; the user's group is appended when
-    it is a valid, non-default group name.
-    """
-    groups = [WAZUH_DEFAULT_GROUP]
-    if user_group and user_group != WAZUH_DEFAULT_GROUP and is_safe_name(user_group):
-        groups.append(user_group)
-    return ",".join(groups)
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +165,8 @@ def build_posix_enroll_script(
     """Return a POSIX sh snippet that enrolls the agent with a token.
 
     The snippet pins <agent_name>/<groups> in ossec.conf, runs
-    wazuh-agent-auth with retries and fallbacks, deletes the token file, and
-    prints exactly one result line:
+    wazuh-agent-auth with retries and the group fallback, deletes the token
+    file, and prints exactly one result line:
 
         ENROLL_RESULT=enrolled NAME=<name> GROUPS=<groups>
         ENROLL_RESULT=failed REASON=<reason> NAME=<name> GROUPS=<groups>
@@ -191,7 +187,6 @@ def build_posix_enroll_script(
     force_flag = " --force-enroll" if force else ""
     e = edit_cmd
     return f"""
-RS_BASE_NAME='{agent_name}'
 RS_NAME='{agent_name}'
 RS_GROUPS='{groups}'
 RS_CONF='{ossec_conf}'
@@ -226,13 +221,9 @@ while [ "$rs_i" -lt {MAX_ENROLL_ATTEMPTS} ]; do
         RS_ENROLLED=1
         break
     fi
+    # The name comes from wazuh-api and must be used as-is: no renaming.
     case "$rs_out" in
-        *9008*|*[Dd]uplicate*name*)
-            RS_REASON=duplicate_name
-            RS_NAME="$RS_BASE_NAME-$(date +%s | tail -c 7)-$rs_i"
-            rs_set_conf
-            continue
-            ;;
+        *9008*|*[Dd]uplicate*name*) RS_REASON=duplicate_name; break ;;
     esac
     case "$rs_rc" in
         2) RS_REASON=token_rejected; break ;;

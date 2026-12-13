@@ -8,7 +8,7 @@ edited with the real perl, as on macOS.
 
 The script must:
   - enroll with `wazuh-agent-auth --token-file` and always delete the token
-  - retry under a unique suffix on a duplicate agent name (error 9008)
+  - stop on a duplicate agent name (error 9008): the name comes from wazuh-api
   - fall back to the "default" group when the manager refuses the group list
     (the user's group doesn't exist on the manager yet)
   - fail fast on a rejected token
@@ -281,29 +281,18 @@ _DUPLICATE = (
 
 
 @pytest.mark.unit
-class TestDuplicateNameRetry:
-    def test_retries_with_suffix_when_first_attempt_duplicates(self, harness):
-        # First call: duplicate. Second call: write key, succeed.
-        _install_agent_auth_script(harness, f'''
-n=$(wc -l < "$AGENT_AUTH_CALLS" | tr -d ' ')
-if [ "$n" = "1" ]; then
-{_DUPLICATE}fi
-{_KEY_OK}''')
+class TestDuplicateName:
+    def test_duplicate_name_fails_without_renaming(self, harness):
+        # The name comes from wazuh-api and must be used as-is.
+        _install_agent_auth_script(harness, _DUPLICATE)
         _install_launchctl_script(harness, 'exit 0\n')
 
         result = _run(harness)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 1
         status = _read_status(harness)
-        assert status["status"] == "success"
-        assert status["enrollment"] == "enrolled"
-        # Suffixed name reported, and pinned in ossec.conf for the retry
-        assert status["agent_name"].startswith("MacBook-AABB-")
-        calls = _calls(harness)
-        assert len(calls) == 2
-        assert f"name={status['agent_name']} " in calls[1]
-        assert f"<agent_name>{status['agent_name']}</agent_name>" in harness["ossec_conf"].read_text()
-        # Groups untouched by a rename
-        assert status["groups"] == "default,drake-gmail.com"
+        assert status["error"] == "duplicate_name"
+        assert status["attempted_name"] == "MacBook-AABB"
+        assert len(_calls(harness)) == 1
 
     def test_all_attempts_duplicate_aborts_before_launchd(self, harness):
         _install_agent_auth_script(harness, _DUPLICATE)

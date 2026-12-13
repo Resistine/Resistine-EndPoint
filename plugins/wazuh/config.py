@@ -48,8 +48,14 @@ LINUX_PKG_ARCH_MAP_RPM = {
 WAZUH_MANAGER = "dashboard.resisti.net"
 WAZUH_AGENT_PORT = "1517"
 
-# Group every agent joins at enrollment. The user's own group is appended when
-# it exists on the manager (see enrollment.build_enrollment_groups).
+# wazuh-api, reachable over the VPN, hands out the enrollment token, agent
+# name and groups (installer-enrollment-contract.md). Same service the chat
+# plugin uses; its certificate is signed by the Resistine root CA.
+# Override with the setting wazuh.api_base or RESISTINE_WAZUH_API_BASE.
+WAZUH_API_BASE = "https://dashboard.resisti.net:8002"
+
+# Group every agent is in. wazuh-api returns it together with the customer's
+# group; enrollment falls back to it alone if the manager refuses the list.
 WAZUH_DEFAULT_GROUP = "default"
 
 # --- Paths ---

@@ -18,7 +18,9 @@ from utils import settings
 from utils.logger import logger
 
 from plugins.wazuh.config import WAZUH_VERSION
+from plugins.wazuh.agent import api_enrollment
 from plugins.wazuh.agent import enrollment as enrollment_tokens
+from plugins.wazuh.agent.api_enrollment import EnrollmentError
 from utils.i18n import get_text
 
 # ---------------------------------------------------------------------------
@@ -122,8 +124,6 @@ def trigger_install(app) -> bool:
     """
     from plugins.wazuh.agent.wazuh_functions_darwin import (
         _launch_postinstall,
-        get_agent_name,
-        get_enrollment_groups,
         write_env_file,
     )
 
@@ -134,43 +134,42 @@ def trigger_install(app) -> bool:
             return False
         _set_state(STATE_INSTALLING)
 
-    # Wazuh 5.0 agents can only enroll with a token: fail before the admin
-    # prompt rather than installing an agent that can never connect.
-    if not enrollment_tokens.has_enrollment_token():
-        _fail(STATE_INSTALL_FAILED, "no_enrollment_token")
-        return False
-
     pkg_path = settings.get(_NAMESPACE, "pkg_cached_path", _CACHED_PKG)
     if not os.path.isfile(pkg_path):
         _fail(STATE_INSTALL_FAILED, "pkg_corrupted")
         return False
 
-    # Agent identity: "default" plus the user's group. If the user's group
-    # doesn't exist on the manager yet, the postinstall script falls back to
-    # "default" alone.
-    agent_name = get_agent_name()
-    agent_group = get_enrollment_groups()
+    # One wazuh-api request per install attempt: the token, the agent name
+    # and the groups to enroll with (installer-enrollment-contract.md).
+    try:
+        grant = api_enrollment.begin()
+    except EnrollmentError as e:
+        _fail(STATE_INSTALL_FAILED, e.reason)
+        return False
+    # Not secret: kept so the confirm call can follow when polling finishes.
+    settings.set(_NAMESPACE, "enroll_request_id", grant.request_id)
 
-    if not write_env_file(agent_name, agent_group):
-        _fail(STATE_INSTALL_FAILED, "script_failed")
+    if not write_env_file(grant.agent_name, grant.groups_csv):
+        _confirm_and_fail("script_failed")
         return False
 
     token_file = enrollment_tokens.write_token_file()
     if not token_file:
-        _fail(STATE_INSTALL_FAILED, "no_enrollment_token")
+        _confirm_and_fail("token_file_failed")
         return False
 
     # Always re-enroll so the manager records the current name + groups.
     # The postinstall script deletes the token file when it exits.
     launched, status_file = _launch_postinstall(
-        pkg_path, agent_name, agent_group, restore_keys=False,
+        pkg_path, grant.agent_name, grant.groups_csv, restore_keys=False,
         token_file=token_file,
     )
     if not launched:
         enrollment_tokens.remove_token_file(token_file)
-        _fail(STATE_INSTALL_FAILED, "user_canceled")
+        _confirm_and_fail("user_canceled")
         return False
 
+    settings.set(_NAMESPACE, "enroll_agent_name", grant.agent_name)
     settings.set(_NAMESPACE, "install_status_file", status_file)
     return True
 
@@ -198,7 +197,7 @@ def poll_install_progress() -> dict:
                 pass
         else:
             error = details.get("error", "script_failed")
-            _fail(STATE_INSTALL_FAILED, error)
+            _confirm_and_fail(error)
             try:
                 os.unlink(status_file)
             except OSError:
@@ -351,8 +350,28 @@ def _do_download():
         _set_state(STATE_DOWNLOADED)
 
 
+def _confirm(ok: bool) -> None:
+    """Send the wazuh-api confirm for the current attempt, once, off-thread."""
+    request_id = settings.get(_NAMESPACE, "enroll_request_id", "")
+    if request_id:
+        settings.delete(_NAMESPACE, "enroll_request_id")
+        api_enrollment.finish_async(request_id, ok)
+    else:
+        enrollment_tokens.remove_local_token_file()
+
+
+def _confirm_and_fail(reason: str) -> None:
+    api_enrollment.set_last_failure(reason)
+    _confirm(ok=False)
+    _fail(STATE_INSTALL_FAILED, reason)
+
+
 def _install_succeeded(details: dict):
     """Handle successful install completion."""
+    agent_name = settings.get(_NAMESPACE, "enroll_agent_name", "")
+    if agent_name:
+        settings.set(_NAMESPACE, "agent_name", agent_name)
+    _confirm(ok=True)
     enrollment = details.get("enrollment", "")
     if enrollment in ("enrolled", "restored"):
         _set_state(STATE_READY)

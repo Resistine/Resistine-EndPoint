@@ -170,3 +170,112 @@ class TestUIReasonMessages:
         assert 'reason.startswith("enroll_rc_")' in content, (
             "main.py must catch enroll_rc_<N> reasons emitted by the script"
         )
+
+
+# ===========================================================================
+# wazuh-api enrollment (installer-enrollment-contract.md)
+# ===========================================================================
+@pytest.mark.unit
+class TestTriggerInstallWithGrant:
+    def _grant(self):
+        from plugins.wazuh.agent.api_enrollment import Grant
+        return Grant(request_id="req-7", agent_name="MacBook-AABB-3fa91c07de",
+                     groups=["default", "user.example.com"], token="T")
+
+    def _downloaded(self, tmp_path, isolated_settings):
+        from plugins.wazuh.agent import installer_service as svc
+        pkg = tmp_path / "wazuh.pkg"
+        pkg.write_bytes(b"pkg")
+        isolated_settings.set("wazuh", "install_state", svc.STATE_DOWNLOADED)
+        isolated_settings.set("wazuh", "pkg_cached_path", str(pkg))
+        return str(pkg)
+
+    def test_launches_with_returned_name_and_groups(self, tmp_path, isolated_settings):
+        from plugins.wazuh.agent import installer_service as svc
+        pkg = self._downloaded(tmp_path, isolated_settings)
+        with patch.object(svc.api_enrollment, "begin", return_value=self._grant()), \
+             patch.object(svc.enrollment_tokens, "write_token_file", return_value="/tmp/t"), \
+             patch("plugins.wazuh.agent.wazuh_functions_darwin.write_env_file",
+                   return_value=True) as env, \
+             patch("plugins.wazuh.agent.wazuh_functions_darwin._launch_postinstall",
+                   return_value=(True, "/tmp/status")) as launch:
+            assert svc.trigger_install(None) is True
+        env.assert_called_once_with("MacBook-AABB-3fa91c07de", "default,user.example.com")
+        args, kwargs = launch.call_args
+        assert args[:3] == (pkg, "MacBook-AABB-3fa91c07de", "default,user.example.com")
+        assert kwargs["token_file"] == "/tmp/t"
+        assert isolated_settings.get("wazuh", "enroll_request_id", "") == "req-7"
+
+    def test_request_failure_fails_before_admin_prompt(self, tmp_path, isolated_settings):
+        from plugins.wazuh.agent import installer_service as svc
+        from plugins.wazuh.agent.api_enrollment import EnrollmentError
+        self._downloaded(tmp_path, isolated_settings)
+        with patch.object(svc.api_enrollment, "begin",
+                          side_effect=EnrollmentError("auth_expired", 401)), \
+             patch("plugins.wazuh.agent.wazuh_functions_darwin._launch_postinstall") as launch:
+            assert svc.trigger_install(None) is False
+        launch.assert_not_called()
+        assert svc.get_failure_reason() == "auth_expired"
+
+    def test_user_cancel_confirms_failed(self, tmp_path, isolated_settings):
+        from plugins.wazuh.agent import installer_service as svc
+        self._downloaded(tmp_path, isolated_settings)
+        with patch.object(svc.api_enrollment, "begin", return_value=self._grant()), \
+             patch.object(svc.api_enrollment, "finish_async") as confirm, \
+             patch.object(svc.enrollment_tokens, "write_token_file", return_value="/tmp/t"), \
+             patch.object(svc.enrollment_tokens, "remove_token_file"), \
+             patch("plugins.wazuh.agent.wazuh_functions_darwin.write_env_file",
+                   return_value=True), \
+             patch("plugins.wazuh.agent.wazuh_functions_darwin._launch_postinstall",
+                   return_value=(False, None)):
+            assert svc.trigger_install(None) is False
+        confirm.assert_called_once_with("req-7", False)
+        assert svc.get_failure_reason() == "user_canceled"
+
+    @pytest.mark.parametrize("status,ok", [("success", True), ("failed", False)])
+    def test_poll_finish_sends_confirm_once(self, tmp_path, isolated_settings, status, ok):
+        from plugins.wazuh.agent import installer_service as svc
+        status_file = _write_status(tmp_path, {
+            "status": status, "step": "done" if ok else "enrollment",
+            "enrollment": "enrolled" if ok else "", "error": "" if ok else "token_rejected",
+        })
+        isolated_settings.set("wazuh", "install_status_file", status_file)
+        isolated_settings.set("wazuh", "install_state", svc.STATE_INSTALLING)
+        isolated_settings.set("wazuh", "enroll_request_id", "req-7")
+        isolated_settings.set("wazuh", "enroll_agent_name", "MacBook-AABB-3fa91c07de")
+        with patch.object(svc.api_enrollment, "finish_async") as confirm:
+            svc.poll_install_progress()
+        confirm.assert_called_once_with("req-7", ok)
+        assert isolated_settings.get("wazuh", "enroll_request_id", "") == ""
+        if ok:
+            assert isolated_settings.get("wazuh", "agent_name", "") == "MacBook-AABB-3fa91c07de"
+        else:
+            assert svc.get_failure_reason() == "token_rejected"
+
+
+@pytest.mark.unit
+class TestWizardNoReenroll:
+    @pytest.mark.parametrize("reason", [
+        "token_rejected", "duplicate_name", "auth_expired", "not_signed_in",
+        "rate_limited", "server_unavailable", "wazuh_api_unreachable",
+        "enrollment_unavailable", "enrollment_invalid", "bad_response",
+    ])
+    def test_reasons_skip_reenroll_and_have_messages(self, reason):
+        from plugins.login import setup_steps
+        assert setup_steps._no_reenroll(reason) is True
+        assert reason in setup_steps._WZ_REASON_KEYS
+        assert f'"{reason}":' in open(os.path.join(
+            os.path.dirname(__file__), "..", "..", "plugins", "wazuh", "main.py")).read()
+
+    @pytest.mark.parametrize("reason", ["manager_unreachable", "enroll_rc_1", "", None])
+    def test_other_reasons_still_reenroll(self, reason):
+        from plugins.login import setup_steps
+        assert setup_steps._no_reenroll(reason) is False
+
+    def test_i18n_keys_exist(self):
+        from plugins.login import setup_steps
+        with open(os.path.join(os.path.dirname(__file__), "..", "..",
+                               "utils", "i18n", "en.json"), encoding="utf-8") as f:
+            strings = json.load(f)
+        for key in setup_steps._WZ_REASON_KEYS.values():
+            assert key in strings, key

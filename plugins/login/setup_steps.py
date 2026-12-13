@@ -783,11 +783,26 @@ _WZ_REASON_KEYS = {
     "duplicate_name": "login.setup_steps.reason_duplicate_name",
     "manager_unreachable": "login.setup_steps.reason_manager_unreachable",
     "enroll_failed": "login.setup_steps.enrollment_with_the_monitoring",
-    "no_enrollment_token": "login.setup_steps.reason_no_enrollment_token",
     "token_rejected": "login.setup_steps.reason_token_rejected",
     "enrollment_refused": "login.setup_steps.reason_enrollment_refused",
     "ca_not_established": "login.setup_steps.reason_ca_not_established",
+    # wazuh-api enrollment request (installer-enrollment-contract.md)
+    "not_signed_in": "login.setup_steps.reason_auth_expired",
+    "auth_expired": "login.setup_steps.reason_auth_expired",
+    "enrollment_unavailable": "login.setup_steps.reason_enrollment_unavailable",
+    "enrollment_invalid": "login.setup_steps.reason_enrollment_invalid",
+    "rate_limited": "login.setup_steps.reason_rate_limited",
+    "server_unavailable": "login.setup_steps.reason_server_unavailable",
+    "wazuh_api_unreachable": "login.setup_steps.reason_wazuh_api_unreachable",
+    "bad_response": "login.setup_steps.reason_bad_response",
 }
+
+
+def _no_reenroll(reason) -> bool:
+    """True when re-enrolling can't help (token / wazuh-api / name problem):
+    the wizard then shows the reason instead of trying again on its own."""
+    from plugins.wazuh.agent.api_enrollment import NO_REENROLL_REASONS
+    return bool(reason) and reason in NO_REENROLL_REASONS
 
 
 def _wazuh_reason_message(reason) -> str:
@@ -951,6 +966,9 @@ class _EndpointStepMac(SetupStep):
                             reason = wz.get_failure_reason() or ""
                             logger.error(f"[EP-SETUP] install failed reason={reason!r} "
                                          f"result={result}")
+                            if _no_reenroll(reason):
+                                self._failed = _wazuh_reason_message(reason)
+                                return
                             # A pure ENROLLMENT failure (enroll_rc_*, duplicate
                             # name, manager unreachable) leaves the package
                             # installed — recover by re-enrolling under a fresh
@@ -1037,11 +1055,22 @@ class _EndpointStepDirect(SetupStep):
                     from plugins.wazuh.agent.wazuh_functions_windows import full_install
 
                 ok = full_install(progress_callback=_status)
-                if not ok and not _wazuh_installed():
+                if not ok:
+                    from plugins.wazuh.agent.api_enrollment import (
+                        last_failure_reason,
+                    )
+                    reason = last_failure_reason()
                     logger.error("[EP-SETUP] full_install failed; "
+                                 f"reason={reason!r} "
                                  f"last_progress={self._last_progress!r}")
-                    self._failed = self._install_fail_message()
-                    return
+                    # Token / wazuh-api / name problems: re-enrolling can't
+                    # help, so show the real reason instead.
+                    if _no_reenroll(reason):
+                        self._failed = _wazuh_reason_message(reason)
+                        return
+                    if not _wazuh_installed():
+                        self._failed = self._install_fail_message()
+                        return
 
             # Ensure the agent is running. On Windows/Linux a failed enrollment
             # leaves the agent installed-but-not-running (agent-auth ran inside

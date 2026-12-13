@@ -26,7 +26,8 @@ from plugins.wazuh.config import (
     LINUX_PKG_ARCH_MAP_RPM,
     LINUX_WAZUH_DIR,
 )
-from plugins.wazuh.agent import enrollment
+from plugins.wazuh.agent import api_enrollment, enrollment
+from plugins.wazuh.agent.api_enrollment import EnrollmentError
 from utils.i18n import get_text
 
 _AGENT_AUTH = f"{LINUX_WAZUH_DIR}/bin/wazuh-agent-auth"
@@ -108,7 +109,14 @@ def _get_machine_id():
     return None
 
 def get_agent_name():
-    """Return a stable, org-unique agent name."""
+    """Return the agent's name.
+
+    Once enrolled, the name wazuh-api assigned (stored at enrollment);
+    before that, a stable local name: hostname + machine-id suffix.
+    """
+    enrolled = settings.get("wazuh", "agent_name", "")
+    if enrolled:
+        return enrolled
     hostname = socket.gethostname()
     machine_id = _get_machine_id()
     if machine_id:
@@ -129,11 +137,6 @@ def get_agent_group():
     if email and email != "default":
         return re.sub(r"[^A-Za-z0-9.\-_]", "", email.replace("@", ".")) or "default"
     return "default"
-
-
-def get_enrollment_groups():
-    """Groups to enroll into: 'default' plus the user's group."""
-    return enrollment.build_enrollment_groups(get_agent_group())
 
 def needs_reenrollment():
     enrolled = settings.get("wazuh", "enrolled_email", "")
@@ -468,144 +471,152 @@ def _key_backup_script():
     )
 
 
-def full_install(progress_callback=None):
-    """Download, install and enroll the Wazuh 5.0 agent in one privileged run."""
-    # Without a token the agent can't enroll — fail before downloading or
-    # prompting for a password.
-    if not enrollment.has_enrollment_token():
-        logger.error("[WAZUH] Install aborted: no enrollment token configured")
-        if progress_callback:
-            progress_callback("Installation failed: no enrollment token configured")
-        return False
-
-    pkg_path = download_package(progress_callback)
-    if not pkg_path:
-        if progress_callback:
-            progress_callback("Download failed")
-        return False
-
-    agent_name = get_agent_name()
-    groups = get_enrollment_groups()
-
-    os_type = _get_os_info()
+def _install_cmd(os_type, pkg_path, agent_name, groups):
     deploy_env = _deploy_env(agent_name, groups)
     if os_type == "deb":
-        install_cmd = f"{deploy_env} dpkg -i '{pkg_path}'"
-    elif os_type == "rpm":
-        install_cmd = f"{deploy_env} rpm -ihv '{pkg_path}'"
-    elif os_type == "arch":
+        return f"{deploy_env} dpkg -i '{pkg_path}'"
+    if os_type == "rpm":
+        return f"{deploy_env} rpm -ihv '{pkg_path}'"
+    if os_type == "arch":
         # No postinst runs when extracting with bsdtar — create the wazuh
         # user/group, extract and fix ownership. Name + groups are pinned in
         # ossec.conf by the enrollment script; the manager address comes from
         # the token via wazuh-agent-auth.
-        install_cmd = (
+        return (
             "(getent group wazuh >/dev/null || groupadd --system wazuh) && "
             "(getent passwd wazuh >/dev/null || useradd --system --no-create-home "
             "--home /var/ossec --shell /sbin/nologin -g wazuh wazuh) && "
             f"bsdtar -xpf '{pkg_path}' -C / && "
             "chown -R wazuh:wazuh /var/ossec"
         )
-    else:
-        logger.error("Unsupported Linux distribution for Wazuh install")
-        if progress_callback:
-            progress_callback(get_text("wazuh.installation_failed"))
-        return False
+    return None
 
-    token_file = enrollment.write_token_file()
-    if not token_file:
-        if progress_callback:
-            progress_callback("Installation failed: no enrollment token configured")
-        return False
 
-    # Stop on install failure; only start the agent once it holds a key.
-    # Failures exit 0 on purpose: the outcome is reported via the
-    # ENROLL_RESULT line, and a non-zero exit would make
-    # run_privileged_command fall back from pkexec to sudo and re-run it all.
-    script = f"""
-        {install_cmd} || {{ echo ENROLL_RESULT=failed REASON=install_pkg; rm -f '{token_file}'; exit 0; }}
-        systemctl stop wazuh-agent 2>/dev/null
-        {_enroll_script(token_file, agent_name, groups)}
-        if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi
-        {_key_backup_script()}
-        systemctl daemon-reload
-        systemctl enable wazuh-agent
-        systemctl restart wazuh-agent
-        sleep 2
-        {_make_agent_state_readable()}
+def full_install(progress_callback=None):
+    """Download, install and enroll the Wazuh 5.0 agent in one privileged run.
+
+    The token, agent name and groups come from wazuh-api (api_enrollment).
     """
+    def _p(msg):
+        if progress_callback:
+            progress_callback(msg)
 
-    if progress_callback:
-        progress_callback("Installing Wazuh agent (admin password required)...")
+    pkg_path = download_package(progress_callback)
+    if not pkg_path:
+        _p("Download failed")
+        return False
 
+    os_type = _get_os_info()
+    if os_type not in ("deb", "rpm", "arch"):
+        logger.error("Unsupported Linux distribution for Wazuh install")
+        _p(get_text("wazuh.installation_failed"))
+        return False
+
+    # One wazuh-api request per install attempt, after the download.
+    _p("Requesting enrollment from the Resistine server...")
     try:
+        grant = api_enrollment.begin()
+    except EnrollmentError as e:
+        logger.error(f"[WAZUH] Install aborted: enrollment request failed ({e.reason})")
+        _p(f"Installation failed: {e.reason}")
+        return False
+
+    ok, reason = False, ""
+    token_file = enrollment.write_token_file()
+    try:
+        if not token_file:
+            reason = "token_file_failed"
+            _p(f"Installation failed: {reason}")
+            return False
+
+        install_cmd = _install_cmd(os_type, pkg_path, grant.agent_name, grant.groups_csv)
+        # Stop on install failure; only start the agent once it holds a key.
+        # Failures exit 0 on purpose: the outcome is reported via the
+        # ENROLL_RESULT line, and a non-zero exit would make
+        # run_privileged_command fall back from pkexec to sudo and re-run it.
+        script = f"""
+            {install_cmd} || {{ echo ENROLL_RESULT=failed REASON=install_pkg; rm -f '{token_file}'; exit 0; }}
+            systemctl stop wazuh-agent 2>/dev/null
+            {_enroll_script(token_file, grant.agent_name, grant.groups_csv)}
+            if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi
+            {_key_backup_script()}
+            systemctl daemon-reload
+            systemctl enable wazuh-agent
+            systemctl restart wazuh-agent
+            sleep 2
+            {_make_agent_state_readable()}
+        """
+
+        _p("Installing Wazuh agent (admin password required)...")
         success, output = run_privileged_command(["sh", "-c", script], timeout=300)
+        result = enrollment.parse_enroll_result(output)
+        logger.info(f"[WAZUH] install ok={success} enrollment={result}")
+
+        if success and result["result"] == enrollment.RESULT_ENROLLED:
+            settings.set("wazuh", "enrolled_email", settings.get("auth", "email", ""))
+            settings.set("wazuh", "agent_name", grant.agent_name)
+            ok = True
+            _p("Confirming with the Resistine server...")
+            return True
+
+        reason = result["reason"] or "install_failed"
+        logger.error(f"[WAZUH] Install/enrollment failed: {reason} output={output!r}")
+        _p(f"Installation failed: {reason}")
+        return False
     finally:
         enrollment.remove_token_file(token_file)
-
-    result = enrollment.parse_enroll_result(output)
-    logger.info(f"[WAZUH] install ok={success} enrollment={result}")
-
-    if success and result["result"] == enrollment.RESULT_ENROLLED:
-        if result["groups"] and "," not in result["groups"]:
-            logger.warning(
-                f"[WAZUH] Enrolled into {result['groups']!r} only — the user's "
-                "group does not exist on the manager yet"
-            )
-        settings.set("wazuh", "enrolled_email", settings.get("auth", "email", ""))
-        if progress_callback:
-            progress_callback("Wazuh agent installed and running")
-        return True
-
-    reason = result["reason"] or "install_failed"
-    logger.error(f"[WAZUH] Install/enrollment failed: {reason} output={output!r}")
-    if progress_callback:
-        progress_callback(f"Installation failed: {reason}")
-    return False
+        # Always report the result; on "ok" this waits (up to ~60 s) until
+        # the manager sees the agent and has fixed its groups if needed.
+        api_enrollment.finish(grant, ok, reason)
+        if ok:
+            _p("Wazuh agent installed and running")
 
 
 def reenroll_agent():
-    """Force a fresh manager registration to recover a dead/invalid key.
+    """Enroll the installed agent again with a fresh wazuh-api grant.
 
     Used when the agent is Running but never reaches ``connected`` (e.g. the
     old agent was deleted server-side after a reinstall, invalidating the
-    reused key). Wipes the local key + backup, enrolls under a fresh unique
-    name so the manager creates a brand-new record, then restarts.
+    reused key). Requests a new grant, wipes the local key + backup, enrolls
+    under the returned agent_name with --force-enroll, restarts and confirms.
     Returns (ok, msg).
     """
-    import time
-
     if not is_agent_installed():
         return (False, "Wazuh agent is not installed")
 
-    token_file = enrollment.write_token_file()
-    if not token_file:
-        return (False, "No enrollment token configured")
-
-    base = get_agent_name()
-    new_name = f"{base}-{str(int(time.time()))[-6:]}"
-    groups = get_enrollment_groups()
-
-    script = f"""
-        systemctl stop wazuh-agent 2>/dev/null
-        pkill -9 -f '{LINUX_WAZUH_DIR}/bin/wazuh-' 2>/dev/null
-        rm -f '{_KEY_BACKUP}'
-        {_enroll_script(token_file, new_name, groups)}
-        if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi  # see full_install
-        {_key_backup_script()}
-        systemctl enable wazuh-agent 2>/dev/null
-        systemctl restart wazuh-agent
-        sleep 2
-        {_make_agent_state_readable()}
-    """
     try:
+        grant = api_enrollment.begin()
+    except EnrollmentError as e:
+        return (False, e.reason)
+
+    ok, reason = False, ""
+    token_file = enrollment.write_token_file()
+    try:
+        if not token_file:
+            reason = "token_file_failed"
+            return (False, reason)
+        script = f"""
+            systemctl stop wazuh-agent 2>/dev/null
+            pkill -9 -f '{LINUX_WAZUH_DIR}/bin/wazuh-' 2>/dev/null
+            rm -f '{_KEY_BACKUP}'
+            {_enroll_script(token_file, grant.agent_name, grant.groups_csv, force=True)}
+            if [ "$RS_ENROLLED" -ne 1 ]; then exit 0; fi  # see full_install
+            {_key_backup_script()}
+            systemctl enable wazuh-agent 2>/dev/null
+            systemctl restart wazuh-agent
+            sleep 2
+            {_make_agent_state_readable()}
+        """
         success, output = run_privileged_command(["sh", "-c", script])
+        result = enrollment.parse_enroll_result(output)
+        if success and result["result"] == enrollment.RESULT_ENROLLED:
+            settings.set("wazuh", "agent_name", grant.agent_name)
+            logger.info(f"Wazuh re-enrolled as {grant.agent_name}")
+            ok = True
+            return (True, f"Re-enrolled as {grant.agent_name}")
+        reason = result["reason"] or "enroll_failed"
+        logger.error(f"Wazuh re-enroll failed: {output!r}")
+        return (False, reason)
     finally:
         enrollment.remove_token_file(token_file)
-
-    result = enrollment.parse_enroll_result(output)
-    if success and result["result"] == enrollment.RESULT_ENROLLED:
-        name = result["name"] or new_name
-        logger.info(f"Wazuh re-enrolled under fresh name {name}")
-        return (True, f"Re-enrolled as {name}")
-    logger.error(f"Wazuh re-enroll failed: {output!r}")
-    return (False, result["reason"] or output or "Re-enrollment failed")
+        api_enrollment.finish(grant, ok, reason)
