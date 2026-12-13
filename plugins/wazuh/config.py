@@ -49,10 +49,12 @@ WAZUH_MANAGER = "dashboard.resisti.net"
 WAZUH_AGENT_PORT = "1517"
 
 # wazuh-api, reachable over the VPN, hands out the enrollment token, agent
-# name and groups (installer-enrollment-contract.md). Same service the chat
-# plugin uses; its certificate is signed by the Resistine root CA.
+# name and groups (installer-enrollment-contract.md). Plain HTTP on 8899:
+# the traffic runs inside the WireGuard tunnel. TODO before going live: TLS
+# on this link (verified with the Resistine root CA, see utils/tls.py) — an
+# https:// base is verified automatically.
 # Override with the setting wazuh.api_base or RESISTINE_WAZUH_API_BASE.
-WAZUH_API_BASE = "https://dashboard.resisti.net:8002"
+WAZUH_API_BASE = "http://dashboard.resisti.net:8899"
 
 # Group every agent is in. wazuh-api returns it together with the customer's
 # group; enrollment falls back to it alone if the manager refuses the list.
