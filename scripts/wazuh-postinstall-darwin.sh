@@ -137,16 +137,24 @@ EFFECTIVE_AGENT_NAME="$AGENT_NAME"
 EFFECTIVE_GROUPS="$AGENT_GROUP"
 DEFAULT_GROUP="default"
 
+# Only edit inside <enrollment>...</enrollment>: other modules have tags of
+# the same name (syscollector's <groups>yes</groups>) that must stay.
+in_enrollment_block() {
+    sed -n '/<enrollment>/,/<\/enrollment>/p' "$OSSEC_CONF" | grep -q "$1"
+}
+
 set_enrollment_conf() {
-    if grep -q '<agent_name>' "$OSSEC_CONF"; then
-        "$PERL_BIN" -pi -e "s|<agent_name>[^<]*</agent_name>|<agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
-    elif grep -q '<enrollment>' "$OSSEC_CONF"; then
-        "$PERL_BIN" -pi -e "s|<enrollment>|<enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
-    else
-        "$PERL_BIN" -pi -e "s|</agent>|  <enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>\n    </enrollment>\n  </agent>|" "$OSSEC_CONF"
+    if ! grep -q '<enrollment>' "$OSSEC_CONF"; then
+        "$PERL_BIN" -pi -e "s|</agent>|  <enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>\n      <groups>${EFFECTIVE_GROUPS}</groups>\n    </enrollment>\n  </agent>|" "$OSSEC_CONF"
+        return
     fi
-    if grep -q '<groups>' "$OSSEC_CONF"; then
-        "$PERL_BIN" -pi -e "s|<groups>[^<]*</groups>|<groups>${EFFECTIVE_GROUPS}</groups>|" "$OSSEC_CONF"
+    if in_enrollment_block '<agent_name>'; then
+        "$PERL_BIN" -pi -e "s|<agent_name>[^<]*</agent_name>|<agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>| if /<enrollment>/../<\/enrollment>/" "$OSSEC_CONF"
+    else
+        "$PERL_BIN" -pi -e "s|<enrollment>|<enrollment>\n      <agent_name>${EFFECTIVE_AGENT_NAME}</agent_name>|" "$OSSEC_CONF"
+    fi
+    if in_enrollment_block '<groups>'; then
+        "$PERL_BIN" -pi -e "s|<groups>[^<]*</groups>|<groups>${EFFECTIVE_GROUPS}</groups>| if /<enrollment>/../<\/enrollment>/" "$OSSEC_CONF"
     else
         "$PERL_BIN" -pi -e "s|<enrollment>|<enrollment>\n      <groups>${EFFECTIVE_GROUPS}</groups>|" "$OSSEC_CONF"
     fi

@@ -113,14 +113,24 @@ pytestmark_posix = pytest.mark.skipif(
     reason="POSIX shell script",
 )
 
+# Shaped like a real 5.0 ossec.conf: syscollector also has a <groups> tag,
+# which must never be touched (it broke agent start-up once).
+_SYSCOLLECTOR = """  <wodle name="syscollector">
+    <disabled>no</disabled>
+    <groups>yes</groups>
+  </wodle>
+"""
 _CONF = """<ossec_config>
   <agent>
+    <manager>
+      <endpoint>alexa.resisti.net</endpoint>
+    </manager>
     <enrollment>
       <agent_name>placeholder</agent_name>
       <groups>placeholder</groups>
     </enrollment>
   </agent>
-</ossec_config>
+""" + _SYSCOLLECTOR + """</ossec_config>
 """
 
 
@@ -145,7 +155,7 @@ def _fake_auth(env, body):
         f"KEYS='{env['keys']}'\n"
         f"CONF='{env['conf']}'\n"
         'name=$(grep -o "<agent_name>[^<]*" "$CONF" | cut -d">" -f2)\n'
-        'groups=$(grep -o "<groups>[^<]*" "$CONF" | cut -d">" -f2)\n'
+        'groups=$(grep -o "<groups>[^<]*" "$CONF" | head -1 | cut -d">" -f2)\n'
         'echo "$* name=$name groups=$groups" >> "$CALLS"\n'
         + body
     )
@@ -246,7 +256,8 @@ class TestPosixEnrollScript:
         assert len(_calls(posix_env)) == 2
 
     def test_inserts_tags_when_missing(self, posix_env):
-        posix_env["conf"].write_text("<ossec_config>\n  <agent>\n  </agent>\n</ossec_config>\n")
+        posix_env["conf"].write_text(
+            "<ossec_config>\n  <agent>\n  </agent>\n" + _SYSCOLLECTOR + "</ossec_config>\n")
         _fake_auth(posix_env, _OK)
         _, parsed = _run_enroll(posix_env)
         assert parsed["result"] == "enrolled"
@@ -285,3 +296,51 @@ def test_gnu_sed_variant_edits_conf(posix_env):
     assert parsed["result"] == "enrolled"
     assert parsed["groups"] == "default"
     assert "<groups>default</groups>" in posix_env["conf"].read_text()
+
+
+@pytest.mark.unit
+@pytestmark_posix
+@pytest.mark.parametrize("edit_cmd", ["perl -pi -e", "sed -i"])
+class TestConfEditsStayInEnrollmentBlock:
+    """Regression: <groups> also exists under syscollector (<groups>yes</groups>).
+    Rewriting it made the agent exit with "Invalid content for tag 'groups' at
+    module 'syscollector'"."""
+
+    def _run(self, posix_env, edit_cmd, conf, auth_body):
+        if edit_cmd.startswith("sed") and subprocess.run(
+                ["sed", "--version"], capture_output=True).returncode != 0:
+            pytest.skip("GNU sed not available")
+        posix_env["conf"].write_text(conf)
+        _fake_auth(posix_env, auth_body)
+        script = enrollment.build_posix_enroll_script(
+            agent_auth=str(posix_env["auth"]), ossec_conf=str(posix_env["conf"]),
+            client_keys=str(posix_env["keys"]), token_file=str(posix_env["token"]),
+            agent_name="host-AB12", groups="default,user.example.com", edit_cmd=edit_cmd,
+        ).replace("sleep 3", "true")
+        out = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                             timeout=60).stdout
+        return enrollment.parse_enroll_result(out), posix_env["conf"].read_text()
+
+    def test_syscollector_groups_untouched(self, posix_env, edit_cmd):
+        parsed, conf = self._run(posix_env, edit_cmd, _CONF, _OK)
+        assert parsed["result"] == "enrolled"
+        assert "<groups>yes</groups>" in conf
+        assert conf.count("<groups>default,user.example.com</groups>") == 1
+        assert conf.count("<agent_name>host-AB12</agent_name>") == 1
+
+    def test_syscollector_untouched_on_group_fallback(self, posix_env, edit_cmd):
+        parsed, conf = self._run(
+            posix_env, edit_cmd, _CONF,
+            'if [ "$groups" != "default" ]; then exit 4; fi\n' + _OK)
+        assert parsed["groups"] == "default"
+        assert "<groups>yes</groups>" in conf
+        assert conf.count("<groups>default</groups>") == 1
+
+    def test_insert_when_block_missing_keeps_syscollector(self, posix_env, edit_cmd):
+        conf_in = "<ossec_config>\n  <agent>\n  </agent>\n" + _SYSCOLLECTOR + "</ossec_config>\n"
+        parsed, conf = self._run(posix_env, edit_cmd, conf_in, _OK)
+        assert parsed["result"] == "enrolled"
+        assert "<groups>yes</groups>" in conf
+        block = conf[conf.index("<enrollment>"):conf.index("</enrollment>")]
+        assert "<agent_name>host-AB12</agent_name>" in block
+        assert "<groups>default,user.example.com</groups>" in block

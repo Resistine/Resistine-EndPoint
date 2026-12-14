@@ -740,6 +740,18 @@ def _wazuh_connection() -> str:
         return "unknown"
 
 
+_reenroll_failure = {"reason": ""}
+
+
+def _reenroll_fail_message(default: str) -> str:
+    """Message for a failed _wazuh_reenroll: the specific reason when it is a
+    known one (token, wazuh-api, manager unreachable, ...), else ``default``."""
+    reason = _reenroll_failure["reason"]
+    if reason in _WZ_REASON_KEYS or reason.startswith("enroll_rc_"):
+        return _wazuh_reason_message(reason)
+    return default
+
+
 def _wazuh_reenroll(on_status) -> bool:
     """Recover a dead/duplicate enrollment (the enroll_rc_* case, common after a
     reinstall): wipe the key + backups, enroll under a fresh unique name, and
@@ -758,6 +770,7 @@ def _wazuh_reenroll(on_status) -> bool:
         logger.error(f"[EP-SETUP] reenroll_agent error: {e}")
         return False
     logger.info(f"[EP-SETUP] reenroll_agent -> {ok} ({msg})")
+    _reenroll_failure["reason"] = "" if ok else str(msg or "")
     if not ok:
         return False
     deadline = time.time() + 60
@@ -991,7 +1004,7 @@ class _EndpointStepMac(SetupStep):
             if needs_reenroll:
                 # Skip the pointless start-with-dead-key; re-enroll directly.
                 if not _wazuh_reenroll(on_status):
-                    self._failed = (
+                    self._failed = _reenroll_fail_message(
                         "Couldn't enroll the endpoint agent with the monitoring "
                         "server. Make sure the VPN is connected, then try again.")
                     return
@@ -1000,9 +1013,10 @@ class _EndpointStepMac(SetupStep):
                     # Can't even start — a dead key can't be fixed by a restart,
                     # so fall back to a fresh enrollment.
                     if not _wazuh_reenroll(on_status):
-                        self._failed = ("Endpoint agent installed but isn't running "
-                                        "yet. You can start it from the Endpoint "
-                                        "page, or skip.")
+                        self._failed = _reenroll_fail_message(
+                            "Endpoint agent installed but isn't running "
+                            "yet. You can start it from the Endpoint "
+                            "page, or skip.")
                         return
                 elif _wazuh_connection() == "disconnected":
                     # Running but the manager rejected the key (classic reinstall
@@ -1081,7 +1095,7 @@ class _EndpointStepDirect(SetupStep):
                              f"last_progress={self._last_progress!r}")
                 # A dead key survives a restart — recover with a fresh enrollment.
                 if not _wazuh_reenroll(_status):
-                    self._failed = (
+                    self._failed = _reenroll_fail_message(
                         "The endpoint agent installed but couldn't reach the "
                         "monitoring server to finish enrolling. Make sure the VPN "
                         "is connected, then try again."

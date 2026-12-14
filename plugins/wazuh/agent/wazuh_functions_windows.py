@@ -466,20 +466,28 @@ $rsGroups = '__GROUPS__'
 $rsEnrolled = $false
 $rsReason = 'enroll_failed'
 function Set-RsConf {
+    # Only edit inside <enrollment>...</enrollment>: other modules have tags of
+    # the same name (syscollector's <groups>yes</groups>) that must stay.
     if (-not (Test-Path $rsConf)) { return }
     $enc = New-Object System.Text.UTF8Encoding($false)
     $c = [System.IO.File]::ReadAllText($rsConf, $enc)
-    if ($c -match '<agent_name>') {
-        $c = $c -replace '<agent_name>[^<]*</agent_name>', "<agent_name>$rsName</agent_name>"
-    } elseif ($c -match '<enrollment>') {
-        $c = $c -replace '<enrollment>', "<enrollment>`r`n      <agent_name>$rsName</agent_name>"
+    $m = [regex]::Match($c, '(?s)<enrollment>.*?</enrollment>')
+    if (-not $m.Success) {
+        $block = "<enrollment>`r`n      <agent_name>$rsName</agent_name>`r`n      <groups>$rsGroups</groups>`r`n    </enrollment>"
+        $c = ([regex]'</agent>').Replace($c, "  $block`r`n  </agent>", 1)
     } else {
-        $c = $c -replace '</agent>', "  <enrollment>`r`n      <agent_name>$rsName</agent_name>`r`n    </enrollment>`r`n  </agent>"
-    }
-    if ($c -match '<groups>') {
-        $c = $c -replace '<groups>[^<]*</groups>', "<groups>$rsGroups</groups>"
-    } else {
-        $c = $c -replace '<enrollment>', "<enrollment>`r`n      <groups>$rsGroups</groups>"
+        $b = $m.Value
+        if ($b -match '<agent_name>') {
+            $b = $b -replace '<agent_name>[^<]*</agent_name>', "<agent_name>$rsName</agent_name>"
+        } else {
+            $b = $b -replace '<enrollment>', "<enrollment>`r`n      <agent_name>$rsName</agent_name>"
+        }
+        if ($b -match '<groups>') {
+            $b = $b -replace '<groups>[^<]*</groups>', "<groups>$rsGroups</groups>"
+        } else {
+            $b = $b -replace '<enrollment>', "<enrollment>`r`n      <groups>$rsGroups</groups>"
+        }
+        $c = $c.Substring(0, $m.Index) + $b + $c.Substring($m.Index + $m.Length)
     }
     [System.IO.File]::WriteAllText($rsConf, $c, $enc)
 }

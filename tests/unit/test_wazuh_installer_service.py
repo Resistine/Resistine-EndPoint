@@ -279,3 +279,18 @@ class TestWizardNoReenroll:
             strings = json.load(f)
         for key in setup_steps._WZ_REASON_KEYS.values():
             assert key in strings, key
+
+
+@pytest.mark.unit
+class TestReenrollFailureMessage:
+    def test_known_reason_shown(self):
+        from plugins.login import setup_steps
+        setup_steps._reenroll_failure["reason"] = "rate_limited"
+        msg = setup_steps._reenroll_fail_message("generic")
+        assert msg != "generic"
+        assert msg == setup_steps._wazuh_reason_message("rate_limited")
+
+    def test_unknown_reason_keeps_default(self):
+        from plugins.login import setup_steps
+        setup_steps._reenroll_failure["reason"] = "Wazuh agent is not installed"
+        assert setup_steps._reenroll_fail_message("generic") == "generic"

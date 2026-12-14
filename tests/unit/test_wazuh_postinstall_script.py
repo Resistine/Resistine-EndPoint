@@ -26,6 +26,13 @@ from pathlib import Path
 
 import pytest
 
+# Real 5.0 ossec.conf also has <groups> under syscollector; it must stay.
+_SYSCOLLECTOR = (
+    '  <wodle name="syscollector">\n'
+    "    <groups>yes</groups>\n"
+    "  </wodle>\n"
+)
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "wazuh-postinstall-darwin.sh"
 
 # Skip on Windows runners — the script is bash-only.
@@ -57,6 +64,7 @@ def harness(tmp_path, allow_subprocess):  # noqa: ARG001 — opts out of the sub
         "      <groups>placeholder</groups>\n"
         "    </enrollment>\n"
         "  </agent>\n"
+        + _SYSCOLLECTOR +
         "</ossec_config>\n"
     )
 
@@ -113,7 +121,7 @@ def _install_agent_auth_script(harness, body: str) -> None:
         f'CLIENT_KEYS={shquote(str(harness["client_keys"]))}\n'
         f'OSSEC_CONF={shquote(str(harness["ossec_conf"]))}\n'
         'name=$(grep -o "<agent_name>[^<]*" "$OSSEC_CONF" | cut -d">" -f2)\n'
-        'groups=$(grep -o "<groups>[^<]*" "$OSSEC_CONF" | cut -d">" -f2)\n'
+        'groups=$(grep -o "<groups>[^<]*" "$OSSEC_CONF" | head -1 | cut -d">" -f2)\n'
         'echo "call: $* name=$name groups=$groups" >> "$AGENT_AUTH_CALLS"\n'
         + body
     )
@@ -206,6 +214,16 @@ class TestSuccessPath:
         # client.keys was backed up
         assert harness["key_backup"].exists()
 
+    def test_syscollector_groups_untouched(self, harness):
+        """Regression: rewriting syscollector's <groups>yes</groups> made the
+        agent exit with a configuration error."""
+        _install_agent_auth_script(harness, _KEY_OK)
+        _install_launchctl_script(harness, 'exit 0\n')
+        assert _run(harness).returncode == 0
+        conf = harness["ossec_conf"].read_text()
+        assert "<groups>yes</groups>" in conf
+        assert conf.count("<groups>default,drake-gmail.com</groups>") == 1
+
     def test_token_file_is_deleted(self, harness):
         _install_agent_auth_script(harness, _KEY_OK)
         _install_launchctl_script(harness, 'exit 0\n')
@@ -214,7 +232,7 @@ class TestSuccessPath:
 
     def test_inserts_enrollment_tags_when_package_wrote_none(self, harness):
         harness["ossec_conf"].write_text(
-            "<ossec_config>\n  <agent>\n  </agent>\n</ossec_config>\n")
+            "<ossec_config>\n  <agent>\n  </agent>\n" + _SYSCOLLECTOR + "</ossec_config>\n")
         _install_agent_auth_script(harness, _KEY_OK)
         _install_launchctl_script(harness, 'exit 0\n')
 
@@ -223,6 +241,7 @@ class TestSuccessPath:
         assert "<agent_name>MacBook-AABB</agent_name>" in conf
         assert "<groups>default,drake-gmail.com</groups>" in conf
         assert conf.index("<enrollment>") < conf.index("</agent>")
+        assert "<groups>yes</groups>" in conf
 
     def test_enable_runs_before_bootstrap(self, harness):
         """Regression test: the uninstall path issues `launchctl disable

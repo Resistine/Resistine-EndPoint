@@ -625,3 +625,18 @@ class TestWazuh5Enrollment:
             assert wf.full_install() is True
         assert finish.call_args.args[1] is True
         set_.assert_any_call("wazuh", "agent_name", "HOST-abc")
+
+
+@pytest.mark.unit
+def test_enroll_ps_only_edits_enrollment_block():
+    """Regression: syscollector's <groups>yes</groups> was rewritten too, and
+    the agent then refused to start. PowerShell isn't available in CI, so this
+    checks that every <groups>/<agent_name> rewrite works on the enrollment
+    block only."""
+    from plugins.wazuh.agent import wazuh_functions_windows as wf
+    ps = wf._enroll_ps("t", "r", "HOST-1", "default,u.x")
+    assert "[regex]::Match($c, '(?s)<enrollment>.*?</enrollment>')" in ps
+    assert "$c -replace '<groups>" not in ps
+    assert "$c -replace '<agent_name>" not in ps
+    assert "$b -replace '<groups>[^<]*</groups>'" in ps
+    assert "([regex]'</agent>').Replace($c," in ps

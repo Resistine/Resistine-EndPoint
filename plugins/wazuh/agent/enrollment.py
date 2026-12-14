@@ -175,8 +175,8 @@ def build_posix_enroll_script(
     before starting an agent that has no key.
 
     ``edit_cmd`` is the in-place line editor: "sed -i" (GNU, Linux) or
-    "perl -pi -e" (macOS, whose BSD sed can't insert newlines). Both take
-    the same ``'s|a|b|' file`` shape. Names and groups are validated to
+    "perl -pi -e" (macOS, whose BSD sed can't insert newlines). Edits of
+    <agent_name>/<groups> are limited to the <enrollment> block. Names and groups are validated to
     [A-Za-z0-9._-] (plus commas for groups) so they are safe in the pattern.
     """
     if not is_safe_name(agent_name):
@@ -185,7 +185,15 @@ def build_posix_enroll_script(
         raise ValueError(f"unsafe group list: {groups!r}")
 
     force_flag = " --force-enroll" if force else ""
-    e = edit_cmd
+    e_all = edit_cmd
+    perl = "perl" in edit_cmd
+
+    def scoped(sub: str) -> str:
+        # Apply ``sub`` only to lines inside <enrollment>...</enrollment>.
+        if perl:
+            return f'{edit_cmd} "{sub} if /<enrollment>/../<\\/enrollment>/" "$RS_CONF"'
+        return f'{edit_cmd} "/<enrollment>/,/<\\/enrollment>/ {sub}" "$RS_CONF"'
+
     return f"""
 RS_NAME='{agent_name}'
 RS_GROUPS='{groups}'
@@ -194,18 +202,25 @@ RS_TOKEN='{token_file}'
 RS_ENROLLED=0
 RS_REASON=enroll_failed
 
+# Only edit inside <enrollment>...</enrollment>: other modules have tags of
+# the same name (syscollector's <groups>yes</groups>) that must stay.
+rs_in_block() {{
+    sed -n '/<enrollment>/,/<\\/enrollment>/p' "$RS_CONF" | grep -q "$1"
+}}
 rs_set_conf() {{
-    if grep -q '<agent_name>' "$RS_CONF"; then
-        {e} "s|<agent_name>[^<]*</agent_name>|<agent_name>$RS_NAME</agent_name>|" "$RS_CONF"
-    elif grep -q '<enrollment>' "$RS_CONF"; then
-        {e} "s|<enrollment>|<enrollment>\\n      <agent_name>$RS_NAME</agent_name>|" "$RS_CONF"
-    else
-        {e} "s|</agent>|  <enrollment>\\n      <agent_name>$RS_NAME</agent_name>\\n    </enrollment>\\n  </agent>|" "$RS_CONF"
+    if ! grep -q '<enrollment>' "$RS_CONF"; then
+        {e_all} "s|</agent>|  <enrollment>\\n      <agent_name>$RS_NAME</agent_name>\\n      <groups>$RS_GROUPS</groups>\\n    </enrollment>\\n  </agent>|" "$RS_CONF"
+        return
     fi
-    if grep -q '<groups>' "$RS_CONF"; then
-        {e} "s|<groups>[^<]*</groups>|<groups>$RS_GROUPS</groups>|" "$RS_CONF"
+    if rs_in_block '<agent_name>'; then
+        {scoped('s|<agent_name>[^<]*</agent_name>|<agent_name>$RS_NAME</agent_name>|')}
     else
-        {e} "s|<enrollment>|<enrollment>\\n      <groups>$RS_GROUPS</groups>|" "$RS_CONF"
+        {e_all} "s|<enrollment>|<enrollment>\\n      <agent_name>$RS_NAME</agent_name>|" "$RS_CONF"
+    fi
+    if rs_in_block '<groups>'; then
+        {scoped('s|<groups>[^<]*</groups>|<groups>$RS_GROUPS</groups>|')}
+    else
+        {e_all} "s|<enrollment>|<enrollment>\\n      <groups>$RS_GROUPS</groups>|" "$RS_CONF"
     fi
 }}
 
